@@ -10,7 +10,7 @@
 import type { AppData, ViewType } from '../types'
 import type { GoalPlan, GoalPlanColumn, GoalSetup, GoalTask, GoalTaskType, GoalTaskStatus, GoalTaskTag, GoalWeek, GoalDay, GoalPostingFit, GoalTopic, GoalFinding, MissingInput } from '../../api/_lib/goalCore.ts'
 import {
-  stripSourceIds, cleanPillar, isRealText, feasibility, measuredFeasibility, weekBounds, weekCount, addDays, endDateFor, planStatus, latestValue, FEASIBILITY_TEXT,
+  stripSourceIds, daysBetween, cleanPillar, isRealText, feasibility, measuredFeasibility, weekBounds, weekCount, addDays, endDateFor, planStatus, latestValue, FEASIBILITY_TEXT,
 } from '../../api/_lib/goalCore.ts'
 import { readFirst100, placeTypeLabel, type First100Place } from './first100.ts'
 import { sourcedCompetitorFacts } from './competitors.ts'
@@ -52,10 +52,12 @@ const PAID_COMMUNITY = /\b(?:paid\s+(?:community|membership|members?|group|subsc
 
 // The landing-page items fix tasks may come from, each with its finding quoted from the CURRENT saved analysis
 const dateOnly = (iso: string | null | undefined) => (typeof iso === 'string' && /^\d{4}-\d{2}-\d{2}/.test(iso) ? iso.slice(0, 10) : null)
+// An audit counts as current up to STALE_AUDIT_DAYS before the reference date (the week being planned)
+export const STALE_AUDIT_DAYS = 14
 export function landingFindings(app: Pick<AppData, 'url_analysis' | 'ai_recommendations' | 'ai_recommendations_at'>, planStart?: string): Array<Omit<GoalSource, 'finding'> & { finding: GoalFinding }> {
   const ua = app.url_analysis
   const out: Array<Omit<GoalSource, 'finding'> & { finding: GoalFinding }> = []
-  const stale = (at: string | null) => !!planStart && !!at && at < planStart
+  const stale = (at: string | null) => !!planStart && !!at && daysBetween(at, planStart) > STALE_AUDIT_DAYS
   const bn = realBottleneck(ua)
   if (bn && isRealText(bn.issue ?? '')) {
     const at = dateOnly(ua?.analyzed_at)
@@ -110,7 +112,7 @@ export function confirmedPlaces(app: AppData): First100Place[] {
 }
 
 // `excluded`: confirmed places left out because they're paid / members-only and the budget is ₹0
-// planStart: the plan's start date — a landing-page analysis from before it is flagged stale ("re-run your audit first")
+// planStart: the start of the week being planned — a landing-page analysis more than 14 days older is flagged stale ("re-run your audit first")
 export function buildGoalSources(app: AppData, budget: number, postOn: ChannelId[] = [], planStart?: string): { sources: GoalSource[]; missing: MissingInput[]; places: First100Place[]; excluded: string[] } {
   const sources: GoalSource[] = []
   const missing: MissingInput[] = []
@@ -120,7 +122,7 @@ export function buildGoalSources(app: AppData, budget: number, postOn: ChannelId
   const ua = app.url_analysis
   if (!ua) missing.push('landing')
   for (const f of landingFindings(app, planStart)) {
-    const stale = f.finding.stale ? ` [AUDIT FROM ${f.finding.analyzed_at?.slice(0, 10)}, BEFORE THIS PLAN STARTED — the page may have changed]` : ''
+    const stale = f.finding.stale ? ` [OLD AUDIT FROM ${f.finding.analyzed_at?.slice(0, 10)}, MORE THAN ${STALE_AUDIT_DAYS} DAYS BEFORE THIS WEEK — the page may have changed]` : ''
     sources.push({ ...f, text: `${f.text}${stale}` })
   }
 
@@ -457,7 +459,7 @@ RULES:
 - Never invent statistics, percentages, prices, member or follower counts, testimonials, quotes or results, and never predict outcomes. Action quantities are fine ("message 5 founders", "reply to 3 posts").
 - ${budgetRule(g.budget) || `Budget: ${budgetLabel(g.budget)}.`}
 - Fix the landing-page bottleneck early in the plan before driving traffic, when a fix source exists.
-- A "fix" task from bottleneck or fix: must act on that source's own finding — name the exact problem it states, in its words. No generic landing-page advice (e.g. "improve your headline", "add social proof") unless that is what the finding says. If the source is marked AUDIT … BEFORE THIS PLAN STARTED, make the task "Re-run your landing page audit first, then fix: …".
+- A "fix" task from bottleneck or fix: must act on that source's own finding — name the exact problem it states, in its words. No generic landing-page advice (e.g. "improve your headline", "add social proof") unless that is what the finding says. If the source is marked OLD AUDIT, make the task "Re-run your landing page audit first, then fix: …".
 ${history ? '- Lean toward the sources and task types that were done or got positive check-in notes last week; rework or drop what was skipped.\n' : ''}- End the week with one short "measure" task.
 
 Return JSON only, no markdown:

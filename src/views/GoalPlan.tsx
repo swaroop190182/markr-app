@@ -8,7 +8,7 @@ import { Card, CardHeader, CopyButton } from '../components/ui'
 import { toast } from '../components/Toast'
 import { callClaude, extractJSON, getAiUsage, AiLimitError } from '../lib/claude'
 import {
-  readGoalColumn, createPlan, feasibility, buildGoalSources, hasGroundingSources, weekPrompt, repairPrompt, parseWeek,
+  weekBounds, readGoalColumn, createPlan, feasibility, buildGoalSources, hasGroundingSources, weekPrompt, repairPrompt, parseWeek,
   addWeek, setTaskStatus, applyCheckin, finishPlan, maybeFinish, planStatus, behindMessage, todaysTasks, todayIn,
   nextWeekDue, nextWeekEarly, unplannedWeeks, weekCount, chartSeries, latestValue, readGtmBudget,
   stripSourceIds, tagsForTask, confirmedPlaces, TASK_TAG_TEXT,
@@ -222,7 +222,7 @@ function TaskRow({ t, tags, finding, post, onStatus, onSource, compact = false }
               {finding.source}{finding.analyzed_at ? ` (${fmtDate(finding.analyzed_at)})` : ''} found: “{finding.text}”
               {finding.stale && (
                 <div style={{ color: 'var(--amber)', fontWeight: 700, marginTop: 3 }}>
-                  ⚠️ Re-run your landing page audit first — this finding is from before your plan started.{' '}
+                  ⚠️ Re-run your landing page audit first — this finding is more than 14 days older than this week of the plan.{' '}
                   <button style={{ ...small(false), marginLeft: 4 }} onClick={onSource}>Open audit →</button>
                 </div>
               )}
@@ -317,7 +317,7 @@ export default function GoalPlanView({ onUpgrade, onEditApp }: { onUpgrade?: () 
 
   // One week: 1 AI call, plus 1 repair call only if the JSON came back cut off / invalid
   async function generateWeek(base: GoalPlan, index: number): Promise<GoalPlan | null> {
-    const { sources, missing, places } = buildGoalSources(app, base.goal.budget, goalChannels(base.goal), base.start_date)
+    const { sources, missing, places } = buildGoalSources(app, base.goal.budget, goalChannels(base.goal), weekBounds(base, index).start_date)
     if (!hasGroundingSources(sources)) { setError('Markr has nothing yet to build tasks from — run one of the missing inputs first.'); return null }
     const posting = weekPosting(base, index, app)   // regular posting: placed in code, no AI call per post
     const prompt = weekPrompt({ app, plan: base, index, sources, missing, scheduled: posting.byDate })
@@ -531,7 +531,8 @@ function ActivePlan({ app, col, plan, today, busy, save, planWeek, goMissing, se
     saveDraft: text => { update(setTaskDraft(latest.current.plan, t.id, text, true)) },
     posted: canTick ? () => { update(markPosted(latest.current.plan, t.id)).then(ok => ok && toast('Marked as posted')) } : undefined,
   } : undefined
-  const findingOf = (t: GoalTask) => t.type === 'fix' ? findingForTask(t, app, plan.start_date) : null
+  // Older saved fix tasks: judged against the start of the week they're in
+  const findingOf = (t: GoalTask, weekStart: string) => t.type === 'fix' ? findingForTask(t, app, weekStart) : null
 
   // Pace inputs (setup's "gained in the last 7 days" / "weekly visitors"), editable without restarting
   const [editingPace, setEditingPace] = useState(false)
@@ -603,7 +604,7 @@ function ActivePlan({ app, col, plan, today, busy, save, planWeek, goMissing, se
         <CardHeader title={`Today · ${fmtDate(today)}`} />
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           {tasks.length
-            ? tasks.map(t => <TaskRow key={t.id} t={t} tags={tagsForTask(t, places)} finding={findingOf(t)} post={postActions(t, true)} onSource={() => openTask(t)} onStatus={s => update(setTaskStatus(plan, t.id, s))} />)
+            ? tasks.map(t => <TaskRow key={t.id} t={t} tags={tagsForTask(t, places)} finding={findingOf(t, currentWeek?.start_date ?? plan.start_date)} post={postActions(t, true)} onSource={() => openTask(t)} onStatus={s => update(setTaskStatus(plan, t.id, s))} />)
             : <div style={{ fontSize: 12, color: 'var(--text3)' }}>{currentWeek ? 'Nothing planned for today — a catch-up day.' : 'This week isn\'t planned yet — plan it below.'}</div>}
         </div>
         <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
@@ -682,7 +683,7 @@ function ActivePlan({ app, col, plan, today, busy, save, planWeek, goMissing, se
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   {d.tasks.length
-                    ? d.tasks.map(t => <TaskRow key={t.id} t={t} tags={tagsForTask(t, places)} finding={findingOf(t)} post={postActions(t, d.date <= today)} compact onSource={() => openTask(t)} onStatus={d.date <= today ? s => update(setTaskStatus(plan, t.id, s)) : undefined} />)
+                    ? d.tasks.map(t => <TaskRow key={t.id} t={t} tags={tagsForTask(t, places)} finding={findingOf(t, w.start_date)} post={postActions(t, d.date <= today)} compact onSource={() => openTask(t)} onStatus={d.date <= today ? s => update(setTaskStatus(plan, t.id, s)) : undefined} />)
                     : <div style={{ fontSize: 11, color: 'var(--text3)' }}>Catch-up day</div>}
                 </div>
               </div>

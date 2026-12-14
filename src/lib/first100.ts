@@ -582,3 +582,13 @@ export function draftsFailedMessage(failed: number, total: number, e: any): stri
   const why = classifyError(e) === 'limit' ? ' — daily AI limit reached' : classifyError(e) === 'timeout' ? ' — the request timed out' : ''
   return `Drafts could not be written for ${failed} of ${total} place${total === 1 ? '' : 's'}${why}. The places are saved; use "Write missing drafts" to try again.`
 }
+
+// Subreddits among the confirmed places ("r/SaaS"), for posts that may only name a confirmed community
+export function confirmedSubreddits(gtmRaw: string | null | undefined): string[] {
+  const out: string[] = []
+  for (const p of readFirst100(gtmRaw)?.places ?? []) {
+    const m = /reddit\.com\/r\/([A-Za-z0-9_]{2,})/i.exec(p?.url ?? '')
+    if (m && !out.some(s => s.toLowerCase() === `r/${m[1]}`.toLowerCase())) out.push(`r/${m[1]}`)
+  }
+  return out
+}

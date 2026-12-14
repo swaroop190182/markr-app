@@ -44,3 +44,10 @@ export function readStudioIntent(appId: number, now = Date.now()): StudioIntent 
     return { appId, channel: o.channel, at: o.at, ...(typeof o.pillar === 'string' ? { pillar: o.pillar } : {}), ...(typeof o.idea === 'string' ? { idea: o.idea } : {}), ...(typeof o.text === 'string' ? { text: o.text } : {}) }
   } catch { return null }
 }
+
+// The Reddit post prompt's subreddit line: name only a confirmed first-100 subreddit, never one from memory
+export function redditSubredditRule(confirmed: string[]): string {
+  return confirmed.length
+    ? `SUBREDDIT: [Pick the best fit of these confirmed communities from "Where your first 100 users are": ${confirmed.join(', ')} — with a one-line reason. Never name any other subreddit.]`
+    : `SUBREDDIT: [Write exactly "a relevant subreddit — see Where your first 100 users are in Markr". Never name a subreddit.]`
+}

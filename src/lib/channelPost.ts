@@ -4,7 +4,8 @@ import { callClaude, getVisionContext, getFounderContext } from './claude'
 import { readCompetitive } from './founder'
 import { realBottleneck, noBottleneck, NO_BOTTLENECK_TEXT } from './bottleneck'
 import type { AppData, ContentContext, PostHistoryEntry } from '../types'
-import type { ChannelId } from './channels'
+import { redditSubredditRule, type ChannelId } from './channels'
+import { confirmedSubreddits } from './first100'
 
 // The label each channel's prompt is written for (matches Content Studio's channel buttons)
 export const CHANNEL_PROMPT_LABEL: Record<ChannelId, string> = {
@@ -40,6 +41,7 @@ export function buildChannelPostPrompt(app: AppData, channel: ChannelId, o: { st
     appDesc:      app.desc,
     recentPosts:  postHistory.slice(-5).map(h => `[${h.channel}] ${h.excerpt.split('\n')[0]}`).join('\n'),
     recentVisuals: postHistory.filter(h => h.channel === 'instagram' && h.visuals).slice(-5).map(h => h.visuals).join('\n'),
+    confirmedSubreddits: confirmedSubreddits(app.gtm_analysis),   // the only subreddits a Reddit post may name
   }
   const label = CHANNEL_PROMPT_LABEL[channel]
   const ctx   = (app as any).content_context as ContentContext | null | undefined
@@ -303,7 +305,7 @@ RULES:
       return `${base}
 Write 1 Reddit post for ${ctx.headline}.
 
-SUBREDDIT: [Recommend the single most relevant subreddit with a one-line reason why. Be specific — not r/entrepreneur but r/SaaS or r/indiegaming etc]
+${redditSubredditRule(ctx.confirmedSubreddits ?? [])}
 
 TITLE: [Question or observation — zero promotional language. Should spark genuine curiosity or discussion. Max 15 words.]
 
@@ -314,6 +316,7 @@ POST BODY:
 
 RULES:
 - Total length: 150-200 words
+- NEVER name any subreddit in the title or body other than one allowed in SUBREDDIT above
 - NEVER mention the app name in the title
 - NEVER say "I built" in the first sentence
 - Sound like someone seeking community input, not someone promoting a product

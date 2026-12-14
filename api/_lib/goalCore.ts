@@ -57,7 +57,7 @@ export interface GoalTask {
 export interface GoalTopic { pillar?: string; idea?: string; text?: string; from?: 'brief' | 'description' }
 
 // The finding a fix task comes from, quoted from the saved analysis. stale = the analysis predates the plan.
-export interface GoalFinding { text: string; source: string; analyzed_at: string | null; stale: boolean }
+export interface GoalFinding { text: string; source: string; analyzed_at: string | null; stale: boolean }   // stale: > 14 days before the planned week
 
 // Pillar names sometimes come back as markdown ("**", "**Tips**") — keep the words, drop the marks
 export function cleanPillar(s: unknown): string {
@@ -386,7 +386,7 @@ export function chartSeries(plan: GoalPlan): Array<{ day: number; date: string; 
 // "Your landing page audit (5 Dec) found: “…”" — plus the re-run note when it predates the plan
 export function findingLine(f: GoalFinding): string {
   const when = f.analyzed_at ? ` (${f.analyzed_at.slice(0, 10)})` : ''
-  return `${f.source}${when} found: “${f.text}”${f.stale ? ' — re-run your landing page audit first: this finding is from before your plan started.' : ''}`
+  return `${f.source}${when} found: “${f.text}”${f.stale ? ' — re-run your landing page audit first: this finding is more than 14 days old.' : ''}`
 }
 
 // ── Daily email section ──────────────────────────────────────────────────────

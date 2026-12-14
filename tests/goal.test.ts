@@ -11,7 +11,8 @@ import {
   setTaskDraft, markPosted, findingLine, weekPosting, addPostingToWeek, defaultGoalChannels, contentTopics, weekPrompt, postingFitText, POSTING,
   type GoalSource,
 } from '../src/lib/goal.ts'
-import { setStudioIntent, readStudioIntent } from '../src/lib/channels.ts'
+import { setStudioIntent, readStudioIntent, redditSubredditRule } from '../src/lib/channels.ts'
+import { confirmedSubreddits } from '../src/lib/first100.ts'
 
 const f = (target: number, start: number, days: number, gain: number | null, visitors: number | null) =>
   feasibility({ target, start_value: start, duration_days: days, gained_last_7: gain, weekly_visitors: visitors })
@@ -517,7 +518,7 @@ test('fix tasks: the bottleneck source quotes the saved finding verbatim, and th
   const bn = s.find(x => x.id === 'bottleneck')!
   assert.match(bn.text, /The audit's finding, verbatim: "The hero says "Learn smarter" but never says it is for Spanish learners\."/)
   assert.equal(bn.finding?.stale, false)                                     // audit on the start day: current
-  assert.doesNotMatch(bn.text, /BEFORE THIS PLAN STARTED/)
+  assert.doesNotMatch(bn.text, /OLD AUDIT/)
   const r = filterGroundedTasks([{ date: D1, tasks: [T('Say who Emrise is for in the hero', 'bottleneck', 'fix', 20, 'Add "for Spanish learners" to the H1.')] }],
     { weekIndex: 0, dates: [D1], sources: s, places: [], budget: 0, minutesPerDay: 60, context: s.map(x => x.text).join('\n') })
   const t = r.days[0].tasks[0]
@@ -526,11 +527,16 @@ test('fix tasks: the bottleneck source quotes the saved finding verbatim, and th
   assert.match(weekPrompt({ app: { name: 'Emrise', category: 'c' }, plan: plan21(), index: 0, sources: s, missing: [] }), /must act on that source's own finding/)
 })
 
-test('fix tasks: an analysis older than the plan start says "re-run your landing page audit first"', () => {
-  const s = buildGoalSources(landingApp(), 0, [], '2026-12-05').sources
+test('fix tasks: an audit up to 14 days older than the planned week is current; older says "re-run your landing page audit first"', () => {
+  // audit 2026-12-03 (recommendations the same day)
+  for (const ref of ['2026-12-05', '2026-12-17']) {                         // 2 and 14 days later: current
+    const src = buildGoalSources(landingApp(), 0, [], ref).sources
+    assert.deepEqual(src.filter(x => x.finding).map(x => x.finding!.stale), [false, false], ref)
+  }
+  const s = buildGoalSources(landingApp(), 0, [], '2026-12-18').sources   // 15 days: old
   const bn = s.find(x => x.id === 'bottleneck')!
   assert.equal(bn.finding?.stale, true)
-  assert.match(bn.text, /AUDIT FROM 2026-12-03, BEFORE THIS PLAN STARTED/)
+  assert.match(bn.text, /OLD AUDIT FROM 2026-12-03, MORE THAN 14 DAYS BEFORE THIS WEEK/)
   assert.equal(s.find(x => x.id === 'fix:1')!.finding?.stale, true)
   assert.match(findingLine(bn.finding!), /re-run your landing page audit first/)
   // older saved fix tasks get their finding from the current saved analysis
@@ -538,4 +544,20 @@ test('fix tasks: an analysis older than the plan start says "re-run your landing
   assert.equal(findingForTask(old, landingApp(), '2026-12-01')?.text, 'Name Spanish learners in the hero')
   assert.equal(findingForTask({ source: { id: 'place:1', label: '', view: '' } }, landingApp(), '2026-12-01'), null)
   assert.equal(landingFindings(app(), '2026-12-01').length, 0)               // no analysis → nothing to quote
+})
+
+// ── Reddit posts name only a confirmed subreddit ─────────────────────────────
+test('reddit prompt: names only confirmed first-100 subreddits, otherwise "a relevant subreddit"', () => {
+  const gtm = JSON.stringify({ first100: { market: 'Global', generated_at: 'x', places: [
+    { name: 'r/Spanish', url: 'https://www.reddit.com/r/Spanish/' }, { name: 'IH', url: 'https://www.indiehackers.com/' },
+    { name: 'Spanish again', url: 'https://old.reddit.com/r/spanish/comments/1' },
+  ] } })
+  assert.deepEqual(confirmedSubreddits(gtm), ['r/Spanish'])
+  assert.deepEqual(confirmedSubreddits(null), [])
+  const some = redditSubredditRule(['r/Spanish'])
+  assert.match(some, /confirmed communities from "Where your first 100 users are": r\/Spanish/)
+  assert.match(some, /Never name any other subreddit/)
+  const none = redditSubredditRule([])
+  assert.match(none, /a relevant subreddit — see Where your first 100 users are/)
+  assert.doesNotMatch(none + some, /r\/SaaS|r\/entrepreneur|r\/indiegaming|most relevant subreddit/)
 })
