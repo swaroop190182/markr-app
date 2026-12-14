@@ -11,10 +11,11 @@ import {
   readGoalColumn, createPlan, feasibility, buildGoalSources, hasGroundingSources, weekPrompt, repairPrompt, parseWeek,
   addWeek, setTaskStatus, applyCheckin, finishPlan, maybeFinish, planStatus, behindMessage, todaysTasks, todayIn,
   nextWeekDue, nextWeekEarly, unplannedWeeks, weekCount, chartSeries, latestValue, readGtmBudget,
+  stripSourceIds, tagsForTask, confirmedPlaces, TASK_TAG_TEXT,
   MISSING_INFO, METRIC_LABELS, FEASIBILITY_TEXT, DURATIONS, GOAL_SYSTEM, GOAL_FEATURE, GOAL_WEEK_CALLS, GOAL_WEEK_MAX_CALLS,
   GOAL_WEEK_MAX_TOKENS, budgetLabel,
 } from '../lib/goal'
-import type { AppData, Feasibility, GoalPlan, GoalPlanColumn, GoalTask, GoalSetup, MissingInput, ViewType } from '../types'
+import type { AppData, Feasibility, GoalPlan, GoalPlanColumn, GoalTask, GoalTaskTag, GoalSetup, MissingInput, ViewType } from '../types'
 
 // ── Small style helpers (same look as FirstHundred) ──────────────────────────
 const btn = (primary = true): React.CSSProperties => ({
@@ -164,17 +165,28 @@ function MissingInputs({ missing, onGo, blocking }: { missing: MissingInput[]; o
 }
 
 // ── Task row ─────────────────────────────────────────────────────────────────
-function TaskRow({ t, onStatus, onSource, compact = false }: { t: GoalTask; onStatus?: (s: GoalTask['status']) => void; onSource: () => void; compact?: boolean }) {
+// Compact rows (week view, future days included) expand to the full description when clicked.
+// Titles and descriptions never show source ids — older saved plans are cleaned at display time.
+function TaskRow({ t, tags, onStatus, onSource, compact = false }: { t: GoalTask; tags: GoalTaskTag[]; onStatus?: (s: GoalTask['status']) => void; onSource: () => void; compact?: boolean }) {
   const done = t.status === 'done', skipped = t.status === 'skipped'
+  const [open, setOpen] = useState(!compact)
+  const title = stripSourceIds(t.title), detail = stripSourceIds(t.detail)
+  const titleStyle: React.CSSProperties = { fontSize: 13, fontWeight: 700, color: 'var(--text)', textDecoration: done ? 'line-through' : 'none' }
   return (
     <div style={{ border: '1px solid var(--border)', borderRadius: 8, padding: compact ? '8px 10px' : '10px 12px', opacity: skipped ? 0.6 : 1 }}>
       <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
         <span aria-hidden style={{ fontSize: 14 }}>{done ? '✅' : skipped ? '⏭️' : TYPE_ICON[t.type]}</span>
         <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)', textDecoration: done ? 'line-through' : 'none' }}>{t.title}</div>
-          {!compact && t.detail && <div style={{ fontSize: 12, color: 'var(--text2)', marginTop: 3, lineHeight: 1.55 }}>{t.detail}</div>}
+          {compact && detail
+            ? <button onClick={() => setOpen(o => !o)} aria-expanded={open}
+                style={{ ...titleStyle, background: 'none', border: 'none', padding: 0, cursor: 'pointer', textAlign: 'left', fontFamily: 'inherit' }}>
+                {title} <span aria-hidden style={{ fontSize: 10, color: 'var(--text3)', fontWeight: 400 }}>{open ? '▴' : '▾'}</span>
+              </button>
+            : <div style={titleStyle}>{title}</div>}
+          {open && detail && <div style={{ fontSize: 12, color: 'var(--text2)', marginTop: 3, lineHeight: 1.55 }}>{detail}</div>}
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 5, flexWrap: 'wrap' }}>
             <span style={chip}>{t.type}</span>
+            {tags.map(g => <span key={g} style={{ ...chip, textTransform: 'none', color: 'var(--amber)', background: 'rgba(212,138,10,.08)' }}>{TASK_TAG_TEXT[g]}</span>)}
             <span style={{ fontSize: 11, color: 'var(--text3)' }}>~{t.minutes} min</span>
             <button onClick={onSource} style={{ fontSize: 11, color: 'var(--accent2)', background: 'none', border: 'none', padding: 0, cursor: 'pointer' }}>From: {t.source.label} →</button>
           </div>
@@ -382,6 +394,7 @@ function ActivePlan({ app, col, plan, today, busy, save, planWeek, goMissing, se
   const [note, setNote] = useState(checkin?.note ?? '')
   const { missing } = useMemo(() => buildGoalSources(app, g.budget), [app, g.budget])
   const missed = unplannedWeeks(plan)
+  const places = useMemo(() => confirmedPlaces(app), [app])
 
   const update = (p: GoalPlan) => {
     const next = { ...col, active: p }
@@ -419,7 +432,7 @@ function ActivePlan({ app, col, plan, today, busy, save, planWeek, goMissing, se
         <CardHeader title={`Today · ${fmtDate(today)}`} />
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           {tasks.length
-            ? tasks.map(t => <TaskRow key={t.id} t={t} onSource={() => setView(t.source.view as ViewType)} onStatus={s => update(setTaskStatus(plan, t.id, s))} />)
+            ? tasks.map(t => <TaskRow key={t.id} t={t} tags={tagsForTask(t, places)} onSource={() => setView(t.source.view as ViewType)} onStatus={s => update(setTaskStatus(plan, t.id, s))} />)
             : <div style={{ fontSize: 12, color: 'var(--text3)' }}>{currentWeek ? 'Nothing planned for today — a catch-up day.' : 'This week isn\'t planned yet — plan it below.'}</div>}
         </div>
         <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
@@ -464,7 +477,7 @@ function ActivePlan({ app, col, plan, today, busy, save, planWeek, goMissing, se
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   {d.tasks.length
-                    ? d.tasks.map(t => <TaskRow key={t.id} t={t} compact onSource={() => setView(t.source.view as ViewType)} onStatus={d.date <= today ? s => update(setTaskStatus(plan, t.id, s)) : undefined} />)
+                    ? d.tasks.map(t => <TaskRow key={t.id} t={t} tags={tagsForTask(t, places)} compact onSource={() => setView(t.source.view as ViewType)} onStatus={d.date <= today ? s => update(setTaskStatus(plan, t.id, s)) : undefined} />)
                     : <div style={{ fontSize: 11, color: 'var(--text3)' }}>Catch-up day</div>}
                 </div>
               </div>

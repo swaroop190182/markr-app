@@ -44,6 +44,31 @@ export interface GoalTask {
   source: { id: string; label: string; view: string }   // the Markr item it comes from (view = a ViewType)
   status: GoalTaskStatus
   updated_at?: string
+  tags?: GoalTaskTag[]            // from the source place's first-100 data
+}
+
+export type GoalTaskTag = 'inactive' | 'paid_community'
+export const TASK_TAG_TEXT: Record<GoalTaskTag, string> = {
+  inactive: '⏳ may be inactive — check first',
+  paid_community: '💳 paid community',
+}
+
+// ── Source ids never reach the user ──────────────────────────────────────────
+// The model cites sources as ids ("draft:5", "[brief]"); the task's "From:" link names the source.
+// Any id left in a title or description is stripped (also applied when showing older saved plans).
+const ID_PREFIXES = 'fix|place|draft|screen|channel|comp'
+const BRACKETED_ID = new RegExp(String.raw`\[\s*(?:(?:${ID_PREFIXES}):[\w-]+|bottleneck|brief|metric|[a-z_]+:\d+)\s*\]`, 'gi')
+const BARE_ID = new RegExp(String.raw`\b(?:${ID_PREFIXES}):[\w-]+\b`, 'gi')
+
+export function stripSourceIds(text: string): string {
+  return text
+    .replace(BRACKETED_ID, '')
+    .replace(BARE_ID, '')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\s+([,.;:!?)])/g, '$1')
+    .replace(/([(])\s+/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
 }
 
 export interface GoalDay { date: string; tasks: GoalTask[] }
@@ -324,8 +349,9 @@ export function goalEmailSection(plan: GoalPlan | null | undefined, today: strin
   const g = plan.goal
   const rows = tasks.map(t => `
       <div style="padding:10px 0;border-bottom:1px solid rgba(255,255,255,.06);">
-        <div style="font-size:14px;color:#f0f0f5;font-weight:600;">${TYPE_EMOJI[t.type] ?? '•'} ${esc(t.title)} <span style="font-size:11px;color:rgba(255,255,255,.4);font-weight:400;">· ~${Math.round(t.minutes)} min</span></div>
-        ${t.detail ? `<div style="font-size:13px;color:rgba(255,255,255,.7);line-height:1.6;margin-top:4px;">${esc(t.detail)}</div>` : ''}
+        <div style="font-size:14px;color:#f0f0f5;font-weight:600;">${TYPE_EMOJI[t.type] ?? '•'} ${esc(stripSourceIds(t.title))} <span style="font-size:11px;color:rgba(255,255,255,.4);font-weight:400;">· ~${Math.round(t.minutes)} min</span></div>
+        ${(t.tags ?? []).length ? `<div style="font-size:11px;color:#f5a623;margin-top:3px;">${(t.tags ?? []).map(g => esc(TASK_TAG_TEXT[g] ?? '')).join(' · ')}</div>` : ''}
+        ${t.detail ? `<div style="font-size:13px;color:rgba(255,255,255,.7);line-height:1.6;margin-top:4px;">${esc(stripSourceIds(t.detail))}</div>` : ''}
         <div style="font-size:11px;color:rgba(165,153,255,.8);margin-top:4px;">From: ${esc(t.source.label)}</div>
       </div>`).join('')
   return `

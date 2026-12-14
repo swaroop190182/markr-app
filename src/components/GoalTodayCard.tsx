@@ -2,7 +2,7 @@
 // No AI calls — planning the next week happens in the Goal plan view, behind its confirm panel.
 import { useStore } from '../lib/store'
 import { Card, CardHeader } from './ui'
-import { readGoalColumn, todayIn, todaysTasks, planStatus, nextWeekDue, setTaskStatus, maybeFinish } from '../lib/goal'
+import { readGoalColumn, todayIn, todaysTasks, planStatus, nextWeekDue, setTaskStatus, maybeFinish, stripSourceIds, tagsForTask, confirmedPlaces, TASK_TAG_TEXT } from '../lib/goal'
 import type { GoalTask } from '../types'
 
 const TYPE_ICON: Record<GoalTask['type'], string> = { fix: '🔧', post: '📣', outreach: '✉️', content: '✍️', measure: '📊' }
@@ -25,6 +25,7 @@ export default function GoalTodayCard() {
   const tasks = todaysTasks(plan, today)
   const due = nextWeekDue(plan, today)
   const g = plan.goal
+  const places = confirmedPlaces(app)
 
   const setStatus = (t: GoalTask, s: GoalTask['status']) => {
     const next = { ...col, active: setTaskStatus(plan, t.id, s) }
@@ -46,7 +47,8 @@ export default function GoalTodayCard() {
               <div key={t.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 10px', border: '1px solid var(--border)', borderRadius: 8, opacity: skipped ? 0.6 : 1 }}>
                 <span aria-hidden>{done ? '✅' : skipped ? '⏭️' : TYPE_ICON[t.type]}</span>
                 <span style={{ flex: 1, fontSize: 12, fontWeight: 600, color: 'var(--text)', textDecoration: done ? 'line-through' : 'none' }}>
-                  {t.title} <span style={{ fontWeight: 400, color: 'var(--text3)' }}>· ~{t.minutes} min</span>
+                  {stripSourceIds(t.title)} <span style={{ fontWeight: 400, color: 'var(--text3)' }}>· ~{t.minutes} min</span>
+                  {tagsForTask(t, places).map(tag => <span key={tag} style={{ marginLeft: 6, fontSize: 10, fontWeight: 600, color: 'var(--amber)' }}>{TASK_TAG_TEXT[tag]}</span>)}
                 </span>
                 <button style={tick(!done)} onClick={() => setStatus(t, done ? 'todo' : 'done')}>{done ? 'Undo' : 'Done'}</button>
                 {!done && <button style={tick(false)} onClick={() => setStatus(t, skipped ? 'todo' : 'skipped')}>{skipped ? 'Undo' : 'Skip'}</button>}

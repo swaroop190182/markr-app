@@ -6,6 +6,7 @@ import {
   feasibility, measuredFeasibility, createPlan, weekBounds, weekCount, nextWeekDue, nextWeekEarly, unplannedWeeks,
   todayIn, planStatus, applyCheckin, addWeek, finishPlan, behindMessage, todaysTasks, goalEmailSection,
   filterGroundedTasks, unconfirmedCommunities, unsourcedClaims, buildGoalSources, hasGroundingSources, parseWeek, weekDates,
+  replaceSourceIds, stripSourceIds, placeTags, tagsForTask,
   type GoalSource,
 } from '../src/lib/goal.ts'
 
@@ -233,6 +234,74 @@ test('parseWeek fails clearly when no task survives grounding', () => {
     /no task survived the grounding check \(1 dropped\)/)
   const w = parseWeek({ days: [{ date: '2026-12-01', tasks: [T('Share your audit in the Indie Founders Slack')] }] }, p, 0, sources, places as any, ['founder_brief'])
   assert.deepEqual([w.start_date, w.end_date, w.days.length, w.missing_inputs], ['2026-12-01', '2026-12-07', 7, ['founder_brief']])
+})
+
+// ── Source ids never reach the user ──────────────────────────────────────────
+test('source ids in titles and descriptions become the source name; leftovers are stripped', () => {
+  const srcs: GoalSource[] = [
+    { id: 'draft:5', label: 'Draft for Sales Group', name: 'your Sales Group draft', text: 'draft', view: 'marketing', place: 5 },
+    { id: 'place:1', label: 'Indie Founders Slack (Community)', name: 'Indie Founders Slack', text: 'Indie Founders Slack', view: 'marketing', place: 1 },
+    { id: 'brief', label: 'Founder brief', name: 'your founder brief', text: 'brief', view: 'overview' },
+  ]
+  const byId = new Map(srcs.map(s => [s.id, s]))
+  assert.equal(replaceSourceIds('Adapt [draft:5] for Sales Group discussion', byId), 'Adapt your Sales Group draft for Sales Group discussion')
+  assert.equal(replaceSourceIds('Post in place:1 using [brief]', byId), 'Post in Indie Founders Slack using your founder brief')
+  assert.equal(replaceSourceIds('Reuse [draft:9] (fix:3) today.', byId), 'Reuse today.')          // unknown ids: removed, not named
+  assert.equal(replaceSourceIds('Write a brief post', byId), 'Write a brief post')                // plain words untouched
+  assert.equal(stripSourceIds('Adapt [draft:5] for Sales Group , then [metric] check'), 'Adapt for Sales Group, then check')
+  assert.equal(stripSourceIds('See https://indiefounders.slack.com/x'), 'See https://indiefounders.slack.com/x')
+
+  // End to end: what's stored has no ids, and the "From:" link still names the source
+  const r = filterGroundedTasks([{ date: D1, tasks: [{ type: 'post', title: 'Adapt [draft:5] for the Sales Group', detail: 'Use [draft:5] — see place:1.', minutes: 15, source: 'draft:5' }] }],
+    { weekIndex: 0, dates: [D1, D2], sources: srcs, places: [...places, { name: 'Sales Group', url: 'https://www.linkedin.com/groups/1/' }] as any, budget: 0, minutesPerDay: 60, context: '' })
+  const t = r.days[0].tasks[0]
+  assert.equal(t.title, 'Adapt your Sales Group draft for the Sales Group')
+  assert.equal(t.detail, 'Use your Sales Group draft — see Indie Founders Slack.')
+  assert.doesNotMatch(`${t.title} ${t.detail}`, /\[|\b(?:draft|place|fix|screen|channel|comp):\w/)
+  assert.deepEqual(t.source, { id: 'draft:5', label: 'Draft for Sales Group', view: 'marketing' })
+})
+
+test('email section never shows a source id, even from an older saved plan', () => {
+  const p = addWeek(plan21(), week(plan21(), 0))
+  p.weeks[0].days[1].tasks[0].title = 'Adapt [draft:5] for Sales Group'
+  const html = goalEmailSection(p, '2026-12-02', 'https://x')
+  assert.match(html, /Adapt for Sales Group/)
+  assert.doesNotMatch(html, /draft:5/)
+})
+
+// ── Possibly-inactive and paid places ────────────────────────────────────────
+const inactivePlaces: any[] = [
+  { name: 'Quiet Forum', url: 'https://quietforum.example/', type: 'forum', possibly_inactive: true, draft: 'hi', rules: null, members: null },
+  { name: 'Busy Slack', url: 'https://busy.slack.com/', type: 'online community', possibly_inactive: false, draft: null,
+    rules: { value: 'Members-only community; paid membership required.', source_url: 'https://busy.slack.com/rules' }, members: null },
+]
+
+test('places: inactive and paid/members-only are tagged from the first-100 data', () => {
+  assert.deepEqual(placeTags(inactivePlaces[0]), ['inactive'])
+  assert.deepEqual(placeTags(inactivePlaces[1]), ['paid_community'])
+  assert.deepEqual(placeTags({ possibly_inactive: false, rules: { value: 'Be kind. No spam.', source_url: 'x' }, members: null }), [])
+  // older saved tasks get their tags from the current data
+  assert.deepEqual(tagsForTask({ source: { id: 'draft:1', label: '', view: '' } }, inactivePlaces), ['inactive'])
+  assert.deepEqual(tagsForTask({ source: { id: 'fix:1', label: '', view: '' } }, inactivePlaces), [])
+})
+
+test('places: active ones are listed first; an inactive place is planned on at most one day a week, tagged', () => {
+  const a = app({ gtm_analysis: JSON.stringify({ first100: { places: inactivePlaces, market: 'Global', generated_at: 'x' } }) })
+  const { sources: s, places: pl } = buildGoalSources(a, 0)
+  assert.deepEqual(s.filter(x => x.place).map(x => x.id), ['place:2', 'place:1', 'draft:1'])   // active first, ids unchanged
+  assert.match(s.find(x => x.id === 'place:1')!.text, /POSSIBLY INACTIVE — use on at most one day this week/)
+  assert.match(s.find(x => x.id === 'place:2')!.text, /PAID \/ MEMBERS-ONLY community/)
+
+  const r = filterGroundedTasks([
+    { date: D1, tasks: [T('Reply to 2 threads in Quiet Forum', 'place:1'), T('Post your intro in Busy Slack', 'place:2')] },
+    { date: D2, tasks: [T('Share the Quiet Forum draft', 'draft:1', 'post'), T('Follow up in Quiet Forum', 'place:1')] },
+  ], { weekIndex: 0, dates: [D1, D2], sources: s, places: pl, budget: 0, minutesPerDay: 60, context: s.map(x => x.text).join('\n') })
+  assert.deepEqual(r.days.map(d => d.tasks.map(t => t.title)), [['Reply to 2 threads in Quiet Forum', 'Post your intro in Busy Slack'], []])
+  assert.equal(r.dropped.count, 2)
+  assert.match(r.dropped.reasons[0], /possibly inactive place — already planned on another day this week/)
+  assert.deepEqual(r.days[0].tasks.map(t => t.tags), [['inactive'], ['paid_community']])
+  assert.match(goalEmailSection({ ...plan21(), weeks: [{ ...week(plan21(), 0), days: [{ date: D1, tasks: r.days[0].tasks }] }] }, D1, 'https://x'),
+    /may be inactive — check first[\s\S]*paid community/)
 })
 
 // ── Sources ──────────────────────────────────────────────────────────────────

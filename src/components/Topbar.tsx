@@ -6,6 +6,7 @@ const VIEW_LABELS: Record<string, string> = {
   strategy: 'Strategy',
   calendar: 'Calendar',
   insights: 'Insights & Analysis',
+  goal:     'Goal plan',
 }
 
 export default function Topbar({ onMenuClick, onSignOut, userEmail }: { onMenuClick?: () => void; onSignOut?: () => void; userEmail?: string }) {

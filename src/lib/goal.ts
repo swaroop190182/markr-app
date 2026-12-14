@@ -8,9 +8,9 @@
 // is a paid tactic at ₹0, or states a figure (a fact or claim) that isn't in the sources.
 
 import type { AppData, ViewType } from '../types'
-import type { GoalPlan, GoalPlanColumn, GoalSetup, GoalTask, GoalTaskType, GoalTaskStatus, GoalWeek, GoalDay, MissingInput } from '../../api/_lib/goalCore.ts'
+import type { GoalPlan, GoalPlanColumn, GoalSetup, GoalTask, GoalTaskType, GoalTaskStatus, GoalTaskTag, GoalWeek, GoalDay, MissingInput } from '../../api/_lib/goalCore.ts'
 import {
-  feasibility, measuredFeasibility, weekBounds, weekCount, addDays, endDateFor, planStatus, latestValue, FEASIBILITY_TEXT,
+  stripSourceIds, feasibility, measuredFeasibility, weekBounds, weekCount, addDays, endDateFor, planStatus, latestValue, FEASIBILITY_TEXT,
 } from '../../api/_lib/goalCore.ts'
 import { readFirst100, placeTypeLabel, type First100Place } from './first100.ts'
 import { sourcedCompetitorFacts } from './competitors.ts'
@@ -37,10 +37,31 @@ export const METRIC_LABELS: Record<GoalSetup['metric'], string> = {
 
 // ── Sources ──────────────────────────────────────────────────────────────────
 export interface GoalSource {
-  id: string          // what the model cites: "fix:1", "place:2", "channel:linkedin", "metric"…
+  id: string          // what the model cites: "fix:1", "place:2", "channel:linkedin", "metric"… — never shown to users
   label: string       // shown on the task as "From: …"
+  name?: string       // display name used in task text in place of a leaked id (defaults to label)
   text: string        // what the model sees
   view: ViewType      // where the item lives in Markr
+  place?: number      // place:n / draft:n → n (same community)
+  tags?: GoalTaskTag[]
+}
+
+// Sourced rules / member info that say joining costs money or is limited to paying members
+const PAID_COMMUNITY = /\b(?:paid\s+(?:community|membership|members?|group|subscription|access|tier|plan)|members?[- ]only|membership\s+(?:fee|is\s+paid|required|costs?)|subscription\s+required|premium\s+(?:members?|membership|community|tier|access)|requires?\s+(?:a\s+)?(?:paid|premium)\b)/i
+
+export function placeTags(p: Pick<First100Place, 'possibly_inactive' | 'rules' | 'members'>): GoalTaskTag[] {
+  const tags: GoalTaskTag[] = []
+  if (p.possibly_inactive) tags.push('inactive')
+  if (PAID_COMMUNITY.test(`${p.rules?.value ?? ''} ${p.members?.value ?? ''}`)) tags.push('paid_community')
+  return tags
+}
+
+// Tags for a saved task, from the current first-100 data (older plans were saved without tags)
+export function tagsForTask(t: Pick<GoalTask, 'source' | 'tags'>, places: First100Place[]): GoalTaskTag[] {
+  if (t.tags) return t.tags
+  const m = /^(?:place|draft):(\d+)$/.exec(t.source.id)
+  const p = m ? places[Number(m[1]) - 1] : undefined
+  return p ? placeTags(p) : []
 }
 
 export const MISSING_INFO: Record<MissingInput, { label: string; action: string; view: ViewType }> = {
@@ -70,17 +91,17 @@ export function buildGoalSources(app: AppData, budget: number): { sources: GoalS
   const ua = app.url_analysis
   if (!ua) missing.push('landing')
   const bn = realBottleneck(ua)
-  if (bn) sources.push({ id: 'bottleneck', label: `Landing page bottleneck: ${bn.label}`, view: 'overview',
+  if (bn) sources.push({ id: 'bottleneck', label: `Landing page bottleneck: ${bn.label}`, name: `your ${bn.label} bottleneck`, view: 'overview',
     text: `#1 landing-page bottleneck: ${bn.label}${bn.score !== null ? ` (${bn.score}/10)` : ''} — ${clip(bn.issue, 200)}` })
   ;(app.ai_recommendations?.priority_fixes ?? []).slice(0, 5).forEach((f, i) => {
     if (!f?.fix) return
-    sources.push({ id: `fix:${i + 1}`, label: `Landing page fix: ${clip(f.fix, 60)}`, view: 'overview', text: `${clip(f.fix, 120)} — how: ${clip(f.how, 220)}` })
+    sources.push({ id: `fix:${i + 1}`, label: `Landing page fix: ${clip(f.fix, 60)}`, name: 'the landing page fix', view: 'overview', text: `${clip(f.fix, 120)} — how: ${clip(f.how, 220)}` })
   })
 
   // Founder brief (intent, not evidence)
   const b = app.founder_brief
   const briefText = [b?.intended_audience && `Audience: ${clip(b.intended_audience, 200)}`, b?.vision && `Vision: ${clip(b.vision, 200)}`, b?.mission && `Mission: ${clip(b.mission, 200)}`].filter(Boolean).join(' · ')
-  if (briefText) sources.push({ id: 'brief', label: 'Founder brief', view: 'overview', text: briefText })
+  if (briefText) sources.push({ id: 'brief', label: 'Founder brief', name: 'your founder brief', view: 'overview', text: briefText })
   else missing.push('founder_brief')
 
   // Product screenshots: friction points and UI issues
@@ -89,20 +110,25 @@ export function buildGoalSources(app: AppData, budget: number): { sources: GoalS
   shots.slice(0, 6).forEach((s, i) => {
     const a = s.analysis!
     const issues = [...(a.friction_points ?? []), ...(a.ui_issues ?? [])].slice(0, 3)
-    if (issues.length) sources.push({ id: `screen:${i + 1}`, label: `Screenshot: ${s.label} screen`, view: 'studio', text: `${s.label} screen issues: ${issues.map(x => clip(x, 120)).join('; ')}` })
+    if (issues.length) sources.push({ id: `screen:${i + 1}`, label: `Screenshot: ${s.label} screen`, name: `your ${s.label} screen`, view: 'studio', text: `${s.label} screen issues: ${issues.map(x => clip(x, 120)).join('; ')}` })
   })
 
-  // Confirmed places + their drafts ("Where your first 100 users are")
+  // Confirmed places + their drafts ("Where your first 100 users are"). Ids keep the saved order;
+  // active places are listed first so the plan leans on them.
   const places = confirmedPlaces(app)
   if (!places.length) missing.push('first100')
-  places.forEach((p, i) => {
-    const n = i + 1
+  const order = places.map((p, i) => ({ p, n: i + 1 })).sort((a, b) => Number(!!a.p.possibly_inactive) - Number(!!b.p.possibly_inactive))
+  for (const { p, n } of order) {
+    const tags = placeTags(p)
     const rules = p.rules?.value ? ` Rules: ${clip(p.rules.value, 160)}.` : ''
     const link = p.no_link ? ' Post WITHOUT a link (rules don\'t clearly allow promotion).' : ''
-    sources.push({ id: `place:${n}`, label: `${p.name} (${placeTypeLabel(p)})`, view: 'marketing',
-      text: `${p.name} — ${placeTypeLabel(p)} — ${p.url}. Why: ${clip(p.why, 140)}.${rules}${link}${p.possibly_inactive ? ' Possibly inactive.' : ''}` })
-    if (p.draft) sources.push({ id: `draft:${n}`, label: `Draft for ${p.name}`, view: 'marketing', text: `Ready draft for ${p.name} (place:${n}): "${clip(p.draft, 200)}"` })
-  })
+    const flags = (tags.includes('inactive') ? ' POSSIBLY INACTIVE — use on at most one day this week, and prefer active places.' : '')
+      + (tags.includes('paid_community') ? ' PAID / MEMBERS-ONLY community.' : '')
+    sources.push({ id: `place:${n}`, label: `${p.name} (${placeTypeLabel(p)})`, name: p.name, view: 'marketing', place: n, tags,
+      text: `${p.name} — ${placeTypeLabel(p)} — ${p.url}. Why: ${clip(p.why, 140)}.${rules}${link}${flags}` })
+    if (p.draft) sources.push({ id: `draft:${n}`, label: `Draft for ${p.name}`, name: `your ${p.name} draft`, view: 'marketing', place: n, tags,
+      text: `Ready draft for ${p.name} (place:${n}): "${clip(p.draft, 200)}"${flags}` })
+  }
 
   // Content Studio channels: GTM-recommended (free ones only at ₹0) + channels already used
   const gtm = readGtm(app.gtm_analysis)
@@ -116,18 +142,18 @@ export function buildGoalSources(app: AppData, budget: number): { sources: GoalS
     const id = h?.channel as ChannelId
     if (id && id in CHANNEL_LABEL && !channels.has(id)) channels.set(id, 'you already post here with Content Studio')
   }
-  for (const [id, why] of channels) sources.push({ id: `channel:${id}`, label: `Content Studio: ${CHANNEL_LABEL[id]}`, view: 'studio', text: `${CHANNEL_LABEL[id]} — ${why}` })
+  for (const [id, why] of channels) sources.push({ id: `channel:${id}`, label: `Content Studio: ${CHANNEL_LABEL[id]}`, name: CHANNEL_LABEL[id], view: 'studio', text: `${CHANNEL_LABEL[id]} — ${why}` })
 
   // Sourced competitor facts only (live search / App Store)
   const comps = readCompetitive(app)?.comps ?? []
   let factN = 0
   comps.slice(0, 5).forEach((c: any) => {
     const line = sourcedCompetitorFacts([c]).split('\n').slice(1).join(' ').replace(/^-\s*/, '')
-    if (line) { factN++; sources.push({ id: `comp:${factN}`, label: `Competitor fact: ${clip(c.name, 40)}`, view: 'insights', text: line }) }
+    if (line) { factN++; sources.push({ id: `comp:${factN}`, label: `Competitor fact: ${clip(c.name, 40)}`, name: clip(c.name, 40), view: 'insights', text: line }) }
   })
   if (!factN) missing.push('competitor_facts')
 
-  sources.push({ id: 'metric', label: 'Your daily check-in', view: 'goal', text: 'The goal metric and your daily check-ins (for measure tasks).' })
+  sources.push({ id: 'metric', label: 'Your daily check-in', name: 'your check-in', view: 'goal', text: 'The goal metric and your daily check-ins (for measure tasks).' })
   return { sources, missing, places }
 }
 
@@ -192,6 +218,8 @@ ${c.sources.map(s => `[${s.id}] ${s.text}`).join('\n')}
 ${c.missing.length ? `\nNOT AVAILABLE (do not fill these gaps with generic advice or assumptions): ${c.missing.join(', ')}\n` : ''}${history ? `\n${history}\n` : ''}
 RULES:
 - Every task cites exactly ONE source id from SOURCES in "source". No source, no task.
+- Source ids are for the "source" field only: never write an id like [draft:5] or place:2 in "title" or "detail" — refer to things by name.
+- A place marked POSSIBLY INACTIVE may appear on at most one day this week; plan active places first.
 - type: "fix" (a landing-page or product fix from bottleneck / fix: / screen: sources), "post" (publish a confirmed draft: or a Content Studio channel: post), "outreach" (talk to people in a confirmed place:), "content" (write content for a channel: or a draft:), "measure" (check the metric and what worked; source "metric").
 - COMMUNITY RULE: name a community only if it is a place: source, using its exact name. Never name any other subreddit, group, forum, Slack/Discord, newsletter or launch site.
 - Follow each place's rules exactly as stated in its source (e.g. post without a link).
@@ -208,7 +236,7 @@ export const repairPrompt = (original: string): string =>
   `${original}\n\nYour previous answer was cut off or was not valid JSON. Answer again with at most 2 tasks per day and each detail under 160 characters.`
 
 // ── Grounding filter ─────────────────────────────────────────────────────────
-const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9/]+/g, ' ').replace(/\s+/g, ' ').trim()
+const norm = (s: string | null | undefined) => (s ?? '').toLowerCase().replace(/[^a-z0-9/]+/g, ' ').replace(/\s+/g, ' ').trim()
 const hostOf = (u: string) => { try { return new URL(u).hostname.toLowerCase().replace(/^(www|old|new|np|m)\./, '') } catch { return '' } }
 
 // Platforms that are themselves communities / launch sites — only usable if confirmed as a place
@@ -220,7 +248,7 @@ const NAMED_COMMUNITY = new RegExp(String.raw`\b((?:[A-Z0-9][\w&'.+-]*\s+){1,5})
 const LEADING_STOP = /^(?:(?:your|the|a|an|this|that|our|my|each|any|every|one|relevant|local|online|same|its|their|in|on|to|at|for|from|post|share|join|reply|comment|ask|message|dm|find|check|read)\s+)+/i
 // "a Facebook group", "your Email newsletter" — a platform, not a named community
 const PLATFORM_ONLY = /^(?:facebook|linkedin|reddit|whatsapp|telegram|discord|slack|google|email|e-mail|instagram|youtube|twitter|x)$/i
-const placeKeyOf = (u: string) => { try { const x = new URL(u); return hostOf(u) + x.pathname.replace(/\/+$/, '').toLowerCase() } catch { return '' } }
+const placeKeyOf = (u: string | null | undefined) => { if (!u) return ''; try { const x = new URL(u); return hostOf(u) + x.pathname.replace(/\/+$/, '').toLowerCase() } catch { return '' } }
 const SUBREDDIT = /(?:^|[^\w])\/?r\/([A-Za-z0-9_]{2,})/g
 const URL_RE = /\bhttps?:\/\/[^\s)"'<>]+/gi
 
@@ -236,7 +264,7 @@ export function unconfirmedCommunities(text: string, places: First100Place[]): s
   // r/name
   for (const m of text.matchAll(SUBREDDIT)) {
     const sub = m[1].toLowerCase()
-    const ok = places.some(p => p.url.toLowerCase().includes(`/r/${sub}`) || norm(p.name).replace(/\s/g, '').includes(sub))
+    const ok = places.some(p => (p.url ?? '').toLowerCase().includes(`/r/${sub}`) || norm(p.name).replace(/\s/g, '').includes(sub))
     if (!ok) bad.push(`r/${m[1]}`)
   }
   // URLs: must be a confirmed place (same host, under its path)
@@ -294,6 +322,15 @@ export function unsourcedClaims(text: string, context: string, budget = 0): stri
   return out
 }
 
+// "Adapt [draft:5] for …" → "Adapt your Sales Group draft for …". Ids of sources Markr doesn't have
+// are removed by stripSourceIds rather than named.
+export function replaceSourceIds(text: string, byId: Map<string, GoalSource>): string {
+  const name = (id: string) => { const s = byId.get(id.toLowerCase()); return s ? (s.name ?? s.label) : null }
+  return stripSourceIds(text
+    .replace(/\[\s*([a-z_]+(?::[\w-]+)?)\s*\]/gi, (m, id: string) => name(id) ?? m)
+    .replace(/\b(?:fix|place|draft|screen|channel|comp):[\w-]+\b/gi, m => name(m) ?? m))
+}
+
 export interface RawTask { type?: unknown; title?: unknown; detail?: unknown; minutes?: unknown; source?: unknown }
 export interface FilterCtx {
   weekIndex: number
@@ -311,12 +348,14 @@ export function filterGroundedTasks(rawDays: Array<{ date?: unknown; tasks?: unk
   const reasons: string[] = []
   const drop = (title: string, why: string) => reasons.push(`"${clip(title, 60) || 'untitled'}": ${why}`)
   const byDate = new Map<string, GoalTask[]>(c.dates.map(d => [d, []]))
+  const inactiveDays = new Map<number, string>()   // possibly-inactive place → the one day it's planned on
   const used = new Map<string, number>(c.dates.map(d => [d, 0]))
 
   for (const day of Array.isArray(rawDays) ? rawDays : []) {
     const date = typeof day?.date === 'string' ? day.date : ''
     for (const t of (Array.isArray(day?.tasks) ? day.tasks : []) as RawTask[]) {
-      const title = clip(t?.title, 100), detail = clip(t?.detail, 300)
+      // Ids the model wrote into the text → the source's name; anything id-like left is stripped
+      const title = clip(replaceSourceIds(clip(t?.title, 140), byId), 100), detail = clip(replaceSourceIds(clip(t?.detail, 400), byId), 300)
       const text = `${title} ${detail}`
       const type = t?.type as GoalTaskType
       const srcId = typeof t?.source === 'string' ? t.source.trim() : ''
@@ -331,16 +370,23 @@ export function filterGroundedTasks(rawDays: Array<{ date?: unknown; tasks?: unk
       const claims = unsourcedClaims(text, c.context, c.budget)
       if (claims.length)                   { drop(title, `states ${claims.join(', ')}, which isn't in Markr's data`); continue }
 
+      if (src.place !== undefined && src.tags?.includes('inactive')) {
+        const day = inactiveDays.get(src.place)
+        if (day && day !== date)           { drop(title, 'possibly inactive place — already planned on another day this week'); continue }
+      }
+
       const list = byDate.get(date)!
       if (list.length >= MAX_TASKS_PER_DAY) { drop(title, `more than ${MAX_TASKS_PER_DAY} tasks that day`); continue }
       const mins = Math.min(Math.max(Math.round(Number(t?.minutes) || 15), 5), c.minutesPerDay)
       const spent = used.get(date)!
       if (list.length > 0 && spent + mins > c.minutesPerDay) { drop(title, `over your ${c.minutesPerDay} minutes that day`); continue }
       used.set(date, spent + mins)
+      if (src.place !== undefined && src.tags?.includes('inactive')) inactiveDays.set(src.place, date)
       list.push({
         id: `w${c.weekIndex + 1}-${date}-${list.length + 1}`, type, title, detail, minutes: mins,
         source: { id: src.id, label: src.label, view: src.view },
         status: 'todo',
+        ...(src.tags?.length ? { tags: src.tags } : {}),
       })
     }
   }
