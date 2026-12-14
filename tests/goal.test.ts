@@ -1,0 +1,254 @@
+// Goal plan: feasibility arithmetic, week rollover, grounding filter (src/lib/goal.ts + api/_lib/goalCore.ts).
+// Run with: npm test
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  feasibility, measuredFeasibility, createPlan, weekBounds, weekCount, nextWeekDue, nextWeekEarly, unplannedWeeks,
+  todayIn, planStatus, applyCheckin, addWeek, finishPlan, behindMessage, todaysTasks, goalEmailSection,
+  filterGroundedTasks, unconfirmedCommunities, unsourcedClaims, buildGoalSources, hasGroundingSources, parseWeek, weekDates,
+  type GoalSource,
+} from '../src/lib/goal.ts'
+
+const f = (target: number, start: number, days: number, gain: number | null, visitors: number | null) =>
+  feasibility({ target, start_value: start, duration_days: days, gained_last_7: gain, weekly_visitors: visitors })
+
+const setup = (o: Partial<Parameters<typeof createPlan>[0]> = {}) => ({
+  metric: 'subscribers' as const, metric_label: 'subscribers', target: 100, start_value: 0, gained_last_7: 10,
+  weekly_visitors: null, duration_days: 21 as const, minutes_per_day: 30, budget: 0, ...o,
+})
+const plan21 = (o = {}) => createPlan(setup(o), '2026-12-01', 'Asia/Kolkata', 'p1', '2026-12-01T00:00:00Z')
+
+// ── Feasibility ──────────────────────────────────────────────────────────────
+test('feasibility: pace ratio boundaries (≤1.5 realistic, ≤3 ambitious, else unlikely)', () => {
+  assert.equal(f(21, 0, 7, 14, null).label, 'realistic')   // 3/day vs 2/day = 1.5×
+  assert.equal(f(42, 0, 7, 14, null).label, 'ambitious')   // 6/day vs 2/day = 3×
+  assert.equal(f(43, 0, 7, 14, null).label, 'unlikely')    // 3.07×
+  assert.equal(f(21, 0, 7, 14, null).basis, 'recent_gain')
+})
+
+test('feasibility: needing >10% of daily visitors to convert is Unlikely, even at a good pace', () => {
+  const r = f(21, 0, 7, 14, 140)                           // 3/day of 20 daily visitors = 15%
+  assert.equal(r.label, 'unlikely')
+  assert.equal(r.suggested_target, 14)                     // min(2×1.5, 20×10%) = 2/day × 7
+})
+
+test('feasibility: visitors only when the recent gain is blank or 0', () => {
+  assert.equal(f(7, 0, 7, null, 350).label, 'realistic')   // 1 of 50/day = 2%
+  const amb = f(21, 0, 7, 0, 350)                          // 3 of 50/day = 6%
+  assert.equal(amb.label, 'ambitious')
+  assert.equal(amb.basis, 'visitors')
+  assert.equal(amb.suggested_target, 10)                   // 50 × 3% × 7 = 10.5 → 10
+  assert.equal(f(49, 0, 7, null, 350).label, 'unlikely')   // 14%
+})
+
+test('feasibility: both blank → Unknown, with a check-back message, no guess', () => {
+  const r = f(100, 0, 21, null, null)
+  assert.equal(r.label, 'unknown')
+  assert.equal(r.basis, 'none')
+  assert.equal(r.suggested_target, null)
+  assert.match(r.text, /^Needs ~4\.8\/day · Unknown — check back after a few days of check-ins$/)
+})
+
+test('feasibility: shows the numbers behind the label', () => {
+  assert.equal(f(100, 0, 21, 10, null).text, "Needs ~4.8/day · you're at ~1.4/day (3.3× faster)")
+  assert.match(f(10, 0, 7, 14, null).text, /within your current pace/)
+  assert.match(f(21, 0, 7, null, 350).text, /6% of your ~50 daily visitors would need to convert/)
+})
+
+test('feasibility: suggested target only when not realistic', () => {
+  assert.equal(f(42, 0, 7, 14, null).suggested_target, 21)    // 2/day × 1.5 × 7
+  assert.equal(f(21, 0, 7, 14, null).suggested_target, null)
+  assert.equal(f(142, 100, 7, 14, null).suggested_target, 121) // counts from the current value
+})
+
+test('feasibility: a target at or below the current value', () => {
+  const r = f(10, 10, 7, 5, null)
+  assert.equal(r.required_per_day, 0)
+  assert.match(r.text, /already at or below/)
+})
+
+test('measured feasibility: needs 7 check-ins, then re-labels from the measured pace', () => {
+  let p = plan21()                                         // 100 in 21 days at 10/week → unlikely
+  assert.equal(p.feasibility.label, 'unlikely')
+  for (let d = 1; d <= 6; d++) p = applyCheckin(p, `2026-12-0${d}`, d * 5, null)
+  assert.equal(measuredFeasibility(p), null)
+  assert.equal(p.feasibility_measured, undefined)
+  p = applyCheckin(p, '2026-12-07', 35, null)              // 5/day measured; 65 left in 14 days = 4.6/day
+  assert.equal(p.feasibility_measured?.label, 'realistic')
+  assert.equal(p.feasibility_measured?.basis, 'measured')
+  assert.equal(p.feasibility_measured?.changed, true)
+  assert.match(p.feasibility_measured!.text, /you've averaged ~5\/day/)
+
+  let q = plan21()
+  for (let d = 1; d <= 7; d++) q = applyCheckin(q, `2026-12-0${d}`, d * 2, null)   // 2/day: still unlikely
+  assert.equal(q.feasibility_measured?.label, 'unlikely')
+  assert.equal(q.feasibility_measured?.changed, false)
+})
+
+// ── Week rollover ────────────────────────────────────────────────────────────
+const week = (p: ReturnType<typeof plan21>, index: number) => ({
+  index, ...weekBounds(p, index), generated_at: 'x', missing_inputs: [], dropped: { count: 0, reasons: [] },
+  days: weekDates(p, index).map(date => ({ date, tasks: [{ id: `${index}-${date}`, type: 'post' as const, title: 't', detail: '', minutes: 10, source: { id: 'metric', label: 'm', view: 'goal' }, status: 'todo' as const }] })),
+})
+
+test('weeks: a 30-day plan is 7,7,7,7,2 days and ends on day 30', () => {
+  const p = createPlan(setup({ duration_days: 30 }), '2026-12-01', 'UTC', 'p')
+  assert.equal(p.end_date, '2026-12-30')
+  assert.equal(weekCount(p), 5)
+  assert.deepEqual([0, 1, 2, 3, 4].map(i => weekDates(p, i).length), [7, 7, 7, 7, 2])
+  assert.deepEqual(weekBounds(p, 4), { start_date: '2026-12-29', end_date: '2026-12-30' })
+})
+
+test('rollover: the next week is due only once the previous week has ended', () => {
+  const p = addWeek(plan21(), week(plan21(), 0))
+  assert.equal(nextWeekDue(p, '2026-12-07'), null)          // last day of week 1
+  assert.equal(nextWeekDue(p, '2026-12-08'), 1)
+  assert.equal(nextWeekEarly(p, '2026-12-03'), 1)           // "Plan next week" early
+  assert.equal(nextWeekDue(p, '2026-12-22'), null)          // plan over
+})
+
+test('rollover: after a gap only the current week is planned; missed weeks stay unplanned', () => {
+  let p = addWeek(plan21(), week(plan21(), 0))
+  assert.equal(nextWeekDue(p, '2026-12-20'), 2)
+  p = addWeek(p, week(p, 2))
+  assert.deepEqual(unplannedWeeks(p), [1])
+  assert.equal(nextWeekDue(p, '2026-12-20'), null)
+  assert.equal(nextWeekEarly(p, '2026-12-20'), null)        // no week 4 in a 21-day plan
+})
+
+test("today uses the plan's timezone", () => {
+  const now = new Date('2026-12-14T20:00:00Z')
+  assert.equal(todayIn('UTC', now), '2026-12-14')
+  assert.equal(todayIn('Asia/Kolkata', now), '2026-12-15')  // 01:30 next day
+  assert.equal(todayIn('Not/AZone', now), '2026-12-14')     // falls back to UTC
+  const p = addWeek(plan21(), week(plan21(), 0))
+  assert.equal(todaysTasks(p, todayIn(p.tz, new Date('2026-12-01T20:00:00Z')))[0].id, '0-2026-12-02')
+})
+
+test('status: finished after the end date or when the target is reached; behind with honest numbers', () => {
+  assert.equal(planStatus(plan21(), '2026-12-22').state, 'finished')
+  assert.equal(planStatus(plan21(), '2026-12-22').reached, false)
+  const hit = applyCheckin(plan21(), '2026-12-10', 100, null)
+  assert.deepEqual([planStatus(hit, '2026-12-10').state, planStatus(hit, '2026-12-10').reached], ['finished', true])
+
+  assert.equal(planStatus(plan21(), '2026-12-03').state, 'active')                      // too early to call it
+  const slow = applyCheckin(plan21(), '2026-12-10', 20, null)
+  const st = planStatus(slow, '2026-12-11')                                              // expected ~47.6
+  assert.equal(st.state, 'behind')
+  assert.equal(st.projected, 42)
+  assert.match(behindMessage(slow, '2026-12-11')!.text, /You're at 20 subscribers — the straight-line path would be about 48 by today/)
+
+  const col = finishPlan({ active: slow, last_finished: null }, '2026-12-22', 'now')
+  assert.equal(col.active, null)
+  assert.deepEqual(col.last_finished?.outcome, { final_value: 20, reached: false, finished_at: 'now' })
+})
+
+test('email section lists only open tasks for today, escaped', () => {
+  let p = addWeek(plan21(), week(plan21(), 0))
+  p.weeks[0].days[1].tasks[0].title = 'Post <b>this</b>'
+  assert.match(goalEmailSection(p, '2026-12-02', 'https://x'), /Today's goal tasks[\s\S]*Post &lt;b&gt;this&lt;\/b&gt;/)
+  assert.equal(goalEmailSection(p, '2026-12-25', 'https://x'), '')
+})
+
+// ── Grounding filter ─────────────────────────────────────────────────────────
+const places: any[] = [{ name: 'Indie Founders Slack', url: 'https://indiefounders.slack.com/', type: 'online community' }]
+const sources: GoalSource[] = [
+  { id: 'place:1',          label: 'Indie Founders Slack (Community)', text: 'Indie Founders Slack', view: 'marketing' },
+  { id: 'fix:1',            label: 'Landing page fix: add testimonials', text: 'Add testimonials', view: 'overview' },
+  { id: 'channel:linkedin', label: 'Content Studio: LinkedIn', text: 'LinkedIn', view: 'studio' },
+  { id: 'metric',           label: 'Your daily check-in', text: 'check-in', view: 'goal' },
+]
+const D1 = '2026-12-01', D2 = '2026-12-02'
+const run = (tasks: any[], o: Partial<Parameters<typeof filterGroundedTasks>[1]> = {}, date = D1) =>
+  filterGroundedTasks([{ date, tasks }], { weekIndex: 0, dates: [D1, D2], sources, places, budget: 0, minutesPerDay: 60, context: sources.map(s => s.text).join('\n'), ...o })
+const kept = (r: ReturnType<typeof run>) => r.days.flatMap(d => d.tasks.map(t => t.title))
+const T = (title: string, source = 'place:1', type = 'outreach', minutes = 15, detail = '') => ({ type, title, detail, minutes, source })
+
+test('grounding: a task naming a community not in the confirmed first-100 list is dropped', () => {
+  const r = run([T('Share your audit in the Growth Pros Discord'), T('Share your audit in the Indie Founders Slack')])
+  assert.deepEqual(kept(r), ['Share your audit in the Indie Founders Slack'])
+  assert.equal(r.dropped.count, 1)
+  assert.match(r.dropped.reasons[0], /Growth Pros Discord — not in your confirmed first-100 places/)
+})
+
+test('grounding: subreddits, known launch sites and URLs must be confirmed places', () => {
+  assert.deepEqual(unconfirmedCommunities('Ask on r/SaaS', places), ['r/SaaS'])
+  assert.deepEqual(unconfirmedCommunities('Launch on Product Hunt', places), ['product hunt'])
+  assert.deepEqual(unconfirmedCommunities('Read https://indiefounders.slack.com/archives/c1 first', places), [])
+  assert.deepEqual(unconfirmedCommunities('See https://othergroup.slack.com/', places), ['https://othergroup.slack.com/'])
+  assert.deepEqual(unconfirmedCommunities('Post in a relevant Facebook group', places), [])   // generic, names nothing
+})
+
+test('grounding: a task citing a source Markr does not have is dropped; label and link come from Markr', () => {
+  const r = run([T('Post the draft', 'place:9'), T('Add 3 testimonials above the fold', 'fix:1', 'fix')])
+  assert.deepEqual(kept(r), ['Add 3 testimonials above the fold'])
+  assert.match(r.dropped.reasons[0], /cites "place:9", not a Markr source/)
+  const t = r.days[0].tasks[0]
+  assert.deepEqual(t.source, { id: 'fix:1', label: 'Landing page fix: add testimonials', view: 'overview' })
+  assert.equal(t.status, 'todo')
+})
+
+test('grounding: paid tactics are dropped at ₹0 and allowed within a budget', () => {
+  const paid = [T('Run LinkedIn ads to your landing page', 'channel:linkedin', 'post')]
+  assert.equal(kept(run(paid)).length, 0)
+  assert.match(run(paid).dropped.reasons[0], /paid tactic with a ₹0 budget/)
+  assert.equal(kept(run(paid, { budget: 5000 })).length, 1)
+})
+
+test('grounding: figures stating a fact or claim are dropped unless sourced', () => {
+  assert.deepEqual(unsourcedClaims('This approach got 3 replies last time', 'ctx'), ['3 replies'])
+  assert.deepEqual(unsourcedClaims('Boost conversion by 20%', 'ctx'), ['20%'])
+  assert.deepEqual(unsourcedClaims('The competitor charges ₹499/mo', 'ctx'), ['₹499'])
+  assert.deepEqual(unsourcedClaims('Groups with 10k members convert best', 'ctx'), ['10k'])
+  assert.deepEqual(unsourcedClaims('Apps that grew 3x in 2024', 'ctx'), ['3x', '2024'])
+  assert.deepEqual(unsourcedClaims('Mention the ₹499/mo price', 'Competitor price ₹499/mo'), [])          // sourced
+  assert.deepEqual(unsourcedClaims('Do more of what got 3 replies', 'post in IH Help got 3 replies'), []) // from a check-in note
+  const r = run([T('Tell them early users saw 40% more signups')])
+  assert.equal(kept(r).length, 0)
+})
+
+test('grounding: action quantities and durations in instructions are allowed', () => {
+  for (const s of ['Message 5 founders in the Indie Founders Slack', 'Reply to 3 posts', 'Spend 15 minutes on replies',
+                   'Interview 3 users about onboarding', 'Reach out to 4 members who asked about pricing', 'Spend ₹500 on one boosted post'])
+    assert.deepEqual(unsourcedClaims(s, 'ctx', 5000), [], s)
+  assert.deepEqual(kept(run([T('Message 5 founders in the Indie Founders Slack')])), ['Message 5 founders in the Indie Founders Slack'])
+})
+
+test('grounding: at most 3 tasks a day, within the minutes budget; dates outside the week dropped', () => {
+  const four = [1, 2, 3, 4].map(i => T(`Task ${i}`, 'metric', 'measure', 5))
+  const r = run(four)
+  assert.deepEqual(kept(r), ['Task 1', 'Task 2', 'Task 3'])
+  assert.match(r.dropped.reasons[0], /more than 3 tasks that day/)
+
+  const tight = run([T('First', 'fix:1', 'fix', 20), T('Second', 'fix:1', 'fix', 20)], { minutesPerDay: 30 })
+  assert.deepEqual(kept(tight), ['First'])
+  assert.match(tight.dropped.reasons[0], /over your 30 minutes/)
+
+  assert.equal(kept(run([T('Later', 'fix:1', 'fix')], {}, '2026-12-09')).length, 0)
+})
+
+test('parseWeek fails clearly when no task survives grounding', () => {
+  const p = plan21()
+  assert.throws(() => parseWeek({ days: [{ date: '2026-12-01', tasks: [T('Ask on r/SaaS')] }] }, p, 0, sources, places as any, []),
+    /no task survived the grounding check \(1 dropped\)/)
+  const w = parseWeek({ days: [{ date: '2026-12-01', tasks: [T('Share your audit in the Indie Founders Slack')] }] }, p, 0, sources, places as any, ['founder_brief'])
+  assert.deepEqual([w.start_date, w.end_date, w.days.length, w.missing_inputs], ['2026-12-01', '2026-12-07', 7, ['founder_brief']])
+})
+
+// ── Sources ──────────────────────────────────────────────────────────────────
+const app = (o: any = {}): any => ({ id: 1, name: 'Markr', category: 'Productivity', pillars: [], features: [], ...o })
+
+test('sources: missing inputs are reported, never filled', () => {
+  const { sources: s, missing } = buildGoalSources(app(), 0)
+  assert.deepEqual(missing, ['landing', 'founder_brief', 'screenshots', 'first100', 'competitor_facts'])
+  assert.deepEqual(s.map(x => x.id), ['metric'])
+  assert.equal(hasGroundingSources(s), false)
+})
+
+test('sources: only free GTM channels at ₹0; brief and channels used become sources', () => {
+  const gtm = JSON.stringify({ channels: [{ name: 'Meta ads', cost: '₹5000/mo' }, { name: 'LinkedIn thought leadership', cost: '₹0/mo', firstAction: 'Post the teardown' }] })
+  const a = app({ gtm_analysis: gtm, founder_brief: { intended_audience: 'solo founders' }, post_history: [{ channel: 'reddit', ts: '', format: '', excerpt: '' }] })
+  const ids = buildGoalSources(a, 0).sources.map(x => x.id)
+  assert.deepEqual(ids, ['brief', 'channel:linkedin', 'channel:reddit', 'metric'])
+  assert.ok(!buildGoalSources(a, 0).missing.includes('founder_brief'))
+})

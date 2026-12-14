@@ -10,8 +10,8 @@ import { toast } from '../components/Toast'
 import type { AppData, AgentPost, ContentContext, PostHistoryEntry, ScreenLabel, ScreenshotAnalysis, ScreenshotImage, ScreenshotVision } from '../types'
 import { SCREEN_LABELS } from '../types'
 import { realBottleneck, noBottleneck, NO_BOTTLENECK_TEXT } from '../lib/bottleneck'
+import { marketingChannelToId, type ChannelId } from '../lib/channels'
 
-type ChannelId = 'instagram' | 'linkedin' | 'twitter' | 'youtube' | 'facebook' | 'whatsapp' | 'email' | 'reddit'
 type SlotKey = 'morning' | 'midday' | 'evening'
 type SlotState = 'idle' | 'generating' | 'ready' | 'error'
 
@@ -25,19 +25,6 @@ const CHANNELS: { id: ChannelId; emoji: string; label: string; desc: string }[] 
   { id: 'email',      emoji: '📧', label: 'Email Newsletter', desc: 'Subject + 200-word body' },
   { id: 'reddit',     emoji: '🔴', label: 'Reddit',           desc: '1 value-add post' },
 ]
-
-function marketingChannelToId(name: string): ChannelId | null {
-  const n = (name ?? '').toLowerCase()
-  if (n.includes('instagram'))                     return 'instagram'
-  if (n.includes('linkedin'))                      return 'linkedin'
-  if (n.includes('twitter') || n === 'x' || n.includes('/x')) return 'twitter'
-  if (n.includes('youtube'))                       return 'youtube'
-  if (n.includes('facebook'))                      return 'facebook'
-  if (n.includes('whatsapp'))                      return 'whatsapp'
-  if (n.includes('email'))                         return 'email'
-  if (n.includes('reddit'))                        return 'reddit'
-  return null
-}
 
 async function fetchTrendingTopics(category: string): Promise<string> {
   const resp = await fetch('/api/trending', {

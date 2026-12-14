@@ -1,0 +1,427 @@
+// Goal plan — grounding, prompts and plan updates. Pure (no Supabase/React) so it can be
+// unit-tested (tests/goal.test.ts). Dates, feasibility, weeks, status and the email section live
+// in api/_lib/goalCore.ts (shared with the daily-email cron) and are re-exported here.
+//
+// Grounding: the model may only use Markr's own stored data for this app, given to it as a
+// numbered SOURCES list. Every task must cite one source; filterGroundedTasks() then drops any
+// task that cites an unknown source, names a community that isn't a confirmed first-100 place,
+// is a paid tactic at ₹0, or states a figure (a fact or claim) that isn't in the sources.
+
+import type { AppData, ViewType } from '../types'
+import type { GoalPlan, GoalPlanColumn, GoalSetup, GoalTask, GoalTaskType, GoalTaskStatus, GoalWeek, GoalDay, MissingInput } from '../../api/_lib/goalCore.ts'
+import {
+  feasibility, measuredFeasibility, weekBounds, weekCount, addDays, endDateFor, planStatus, latestValue, FEASIBILITY_TEXT,
+} from '../../api/_lib/goalCore.ts'
+import { readFirst100, placeTypeLabel, type First100Place } from './first100.ts'
+import { sourcedCompetitorFacts } from './competitors.ts'
+import { readCompetitive } from './founder.ts'
+import { budgetRule, budgetLabel, isPaidChannel, readGtm } from './gtm.ts'
+import { realBottleneck } from './bottleneck.ts'
+import { marketingChannelToId, type ChannelId } from './channels.ts'
+
+export * from '../../api/_lib/goalCore.ts'
+
+// ── Cost ─────────────────────────────────────────────────────────────────────
+export const GOAL_FEATURE = 'goal_week'     // logged per call by /api/claude (timing + usage)
+export const GOAL_WEEK_CALLS = 1            // one call per week…
+export const GOAL_WEEK_MAX_CALLS = 2        // …plus one repair call only if the JSON is cut off / invalid
+export const GOAL_WEEK_MAX_TOKENS = 2500
+export const GOAL_SYSTEM = 'You plan small daily growth tasks for an indie founder. Use only the SOURCES given. Output ONLY valid JSON, no markdown.'
+
+export const MAX_TASKS_PER_DAY = 3
+export const TASK_TYPES: GoalTaskType[] = ['fix', 'post', 'outreach', 'content', 'measure']
+
+export const METRIC_LABELS: Record<GoalSetup['metric'], string> = {
+  signups: 'signups', subscribers: 'subscribers', downloads: 'downloads', paid_users: 'paid users', waitlist: 'waitlist sign-ups', custom: '',
+}
+
+// ── Sources ──────────────────────────────────────────────────────────────────
+export interface GoalSource {
+  id: string          // what the model cites: "fix:1", "place:2", "channel:linkedin", "metric"…
+  label: string       // shown on the task as "From: …"
+  text: string        // what the model sees
+  view: ViewType      // where the item lives in Markr
+}
+
+export const MISSING_INFO: Record<MissingInput, { label: string; action: string; view: ViewType }> = {
+  landing:          { label: 'No landing page analysis yet — no page fixes can be planned.',               action: 'Analyze your landing page', view: 'overview' },
+  founder_brief:    { label: 'No founder brief yet — tasks won\'t assume who your audience is.',           action: 'Add a founder brief (Edit app)', view: 'overview' },
+  first100:         { label: 'No confirmed places from "Where your first 100 users are" — no community posts or outreach can be planned.', action: 'Find places', view: 'marketing' },
+  screenshots:      { label: 'No analyzed product screenshots — no in-product fixes from screens.',         action: 'Add screenshots in Content Studio', view: 'studio' },
+  competitor_facts: { label: 'No sourced competitor facts — tasks won\'t mention competitors.',            action: 'Run Competitive Intelligence', view: 'insights' },
+}
+
+const CHANNEL_LABEL: Record<ChannelId, string> = {
+  instagram: 'Instagram', linkedin: 'LinkedIn', twitter: 'Twitter / X', youtube: 'YouTube Shorts',
+  facebook: 'Facebook', whatsapp: 'WhatsApp', email: 'Email newsletter', reddit: 'Reddit',
+}
+
+const clip = (s: unknown, n: number) => { const t = typeof s === 'string' ? s.replace(/\s+/g, ' ').trim() : ''; return t.length <= n ? t : t.slice(0, n - 1).trimEnd() + '…' }
+
+export function confirmedPlaces(app: AppData): First100Place[] {
+  return readFirst100(app.gtm_analysis)?.places ?? []
+}
+
+export function buildGoalSources(app: AppData, budget: number): { sources: GoalSource[]; missing: MissingInput[]; places: First100Place[] } {
+  const sources: GoalSource[] = []
+  const missing: MissingInput[] = []
+
+  // Landing page: real bottleneck (only a dimension below 7) + AI priority fixes
+  const ua = app.url_analysis
+  if (!ua) missing.push('landing')
+  const bn = realBottleneck(ua)
+  if (bn) sources.push({ id: 'bottleneck', label: `Landing page bottleneck: ${bn.label}`, view: 'overview',
+    text: `#1 landing-page bottleneck: ${bn.label}${bn.score !== null ? ` (${bn.score}/10)` : ''} — ${clip(bn.issue, 200)}` })
+  ;(app.ai_recommendations?.priority_fixes ?? []).slice(0, 5).forEach((f, i) => {
+    if (!f?.fix) return
+    sources.push({ id: `fix:${i + 1}`, label: `Landing page fix: ${clip(f.fix, 60)}`, view: 'overview', text: `${clip(f.fix, 120)} — how: ${clip(f.how, 220)}` })
+  })
+
+  // Founder brief (intent, not evidence)
+  const b = app.founder_brief
+  const briefText = [b?.intended_audience && `Audience: ${clip(b.intended_audience, 200)}`, b?.vision && `Vision: ${clip(b.vision, 200)}`, b?.mission && `Mission: ${clip(b.mission, 200)}`].filter(Boolean).join(' · ')
+  if (briefText) sources.push({ id: 'brief', label: 'Founder brief', view: 'overview', text: briefText })
+  else missing.push('founder_brief')
+
+  // Product screenshots: friction points and UI issues
+  const shots = (app.screenshot_vision?.screenshots ?? []).filter(s => s.analysis)
+  if (!shots.length) missing.push('screenshots')
+  shots.slice(0, 6).forEach((s, i) => {
+    const a = s.analysis!
+    const issues = [...(a.friction_points ?? []), ...(a.ui_issues ?? [])].slice(0, 3)
+    if (issues.length) sources.push({ id: `screen:${i + 1}`, label: `Screenshot: ${s.label} screen`, view: 'studio', text: `${s.label} screen issues: ${issues.map(x => clip(x, 120)).join('; ')}` })
+  })
+
+  // Confirmed places + their drafts ("Where your first 100 users are")
+  const places = confirmedPlaces(app)
+  if (!places.length) missing.push('first100')
+  places.forEach((p, i) => {
+    const n = i + 1
+    const rules = p.rules?.value ? ` Rules: ${clip(p.rules.value, 160)}.` : ''
+    const link = p.no_link ? ' Post WITHOUT a link (rules don\'t clearly allow promotion).' : ''
+    sources.push({ id: `place:${n}`, label: `${p.name} (${placeTypeLabel(p)})`, view: 'marketing',
+      text: `${p.name} — ${placeTypeLabel(p)} — ${p.url}. Why: ${clip(p.why, 140)}.${rules}${link}${p.possibly_inactive ? ' Possibly inactive.' : ''}` })
+    if (p.draft) sources.push({ id: `draft:${n}`, label: `Draft for ${p.name}`, view: 'marketing', text: `Ready draft for ${p.name} (place:${n}): "${clip(p.draft, 200)}"` })
+  })
+
+  // Content Studio channels: GTM-recommended (free ones only at ₹0) + channels already used
+  const gtm = readGtm(app.gtm_analysis)
+  const channels = new Map<ChannelId, string>()
+  for (const ch of Array.isArray(gtm.channels) ? gtm.channels : []) {
+    if (budget <= 0 && isPaidChannel(ch)) continue
+    const id = marketingChannelToId(ch?.name ?? '')
+    if (id && !channels.has(id)) channels.set(id, ch?.firstAction ? `recommended in your Marketing plan; first action: ${clip(ch.firstAction, 160)}` : 'recommended in your Marketing plan')
+  }
+  for (const h of app.post_history ?? []) {
+    const id = h?.channel as ChannelId
+    if (id && id in CHANNEL_LABEL && !channels.has(id)) channels.set(id, 'you already post here with Content Studio')
+  }
+  for (const [id, why] of channels) sources.push({ id: `channel:${id}`, label: `Content Studio: ${CHANNEL_LABEL[id]}`, view: 'studio', text: `${CHANNEL_LABEL[id]} — ${why}` })
+
+  // Sourced competitor facts only (live search / App Store)
+  const comps = readCompetitive(app)?.comps ?? []
+  let factN = 0
+  comps.slice(0, 5).forEach((c: any) => {
+    const line = sourcedCompetitorFacts([c]).split('\n').slice(1).join(' ').replace(/^-\s*/, '')
+    if (line) { factN++; sources.push({ id: `comp:${factN}`, label: `Competitor fact: ${clip(c.name, 40)}`, view: 'insights', text: line }) }
+  })
+  if (!factN) missing.push('competitor_facts')
+
+  sources.push({ id: 'metric', label: 'Your daily check-in', view: 'goal', text: 'The goal metric and your daily check-ins (for measure tasks).' })
+  return { sources, missing, places }
+}
+
+// Anything besides the check-in to build tasks from?
+export const hasGroundingSources = (sources: GoalSource[]): boolean => sources.some(s => s.id !== 'metric')
+
+// ── Plan creation ────────────────────────────────────────────────────────────
+export function createPlan(setup: Omit<GoalSetup, 'original_target'> & { original_target?: number }, today: string, tz: string, id: string, now = new Date().toISOString()): GoalPlan {
+  const goal: GoalSetup = { ...setup, original_target: setup.original_target ?? setup.target }
+  return {
+    v: 1, id, created_at: now, goal,
+    start_date: today, end_date: endDateFor(today, goal.duration_days), tz,
+    feasibility: feasibility(goal),
+    weeks: [], checkins: {}, status: 'active',
+  }
+}
+
+export function readGoalColumn(raw: unknown): GoalPlanColumn {
+  const o = raw && typeof raw === 'object' ? raw as any : {}
+  return { active: o.active ?? null, last_finished: o.last_finished ?? null }
+}
+
+// ── Prompt ───────────────────────────────────────────────────────────────────
+const weekday = (d: string) => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date(d + 'T00:00:00Z').getUTCDay()]
+
+export function weekDates(plan: GoalPlan, index: number): string[] {
+  const { start_date, end_date } = weekBounds(plan, index)
+  const out: string[] = []
+  for (let d = start_date; d <= end_date; d = addDays(d, 1)) out.push(d)
+  return out
+}
+
+// What happened in the last generated week: tasks done/skipped and the check-ins (values + notes)
+export function lastWeekSummary(plan: GoalPlan, beforeIndex: number): string {
+  const prev = [...plan.weeks].filter(w => w.index < beforeIndex).sort((a, b) => b.index - a.index)[0]
+  if (!prev) return ''
+  const lines: string[] = [`LAST PLANNED WEEK (week ${prev.index + 1}) — what the founder did:`]
+  for (const d of prev.days) for (const t of d.tasks) lines.push(`- ${d.date} [${t.status.toUpperCase()}] ${t.type} · ${t.source.id} · ${clip(t.title, 80)}`)
+  const notes = Object.entries(plan.checkins ?? {}).filter(([date]) => date >= prev.start_date && date <= prev.end_date).sort(([a], [b]) => a.localeCompare(b))
+  if (notes.length) {
+    lines.push('CHECK-INS:')
+    for (const [date, c] of notes) lines.push(`- ${date}: ${c.value ?? '—'} ${plan.goal.metric_label}${c.note ? ` · note: "${clip(c.note, 140)}"` : ''}`)
+  }
+  return lines.join('\n')
+}
+
+export function weekPrompt(c: { app: Pick<AppData, 'name' | 'category'>; plan: GoalPlan; index: number; sources: GoalSource[]; missing: MissingInput[] }): string {
+  const { plan, index } = c
+  const g = plan.goal
+  const dates = weekDates(plan, index)
+  const latest = latestValue(plan).value
+  const f = plan.feasibility_measured ?? plan.feasibility
+  const history = lastWeekSummary(plan, index)
+  return `Plan week ${index + 1} of ${weekCount(plan)} of a ${g.duration_days}-day plan toward a growth goal for ${c.app.name}, a ${c.app.category} app.
+
+GOAL: ${g.target} ${g.metric_label} by ${plan.end_date} (started at ${g.start_value}, now ${latest}). Feasibility: ${FEASIBILITY_TEXT[f.label]} — ${f.text}.
+TIME: about ${g.minutes_per_day} minutes per day. Plan 1–${MAX_TASKS_PER_DAY} tasks per day whose minutes add up to at most ${g.minutes_per_day}.
+DAYS: ${dates.map(d => `${d} (${weekday(d)})`).join(', ')}
+
+SOURCES — Markr's own data for this app, the ONLY material you may use:
+${c.sources.map(s => `[${s.id}] ${s.text}`).join('\n')}
+${c.missing.length ? `\nNOT AVAILABLE (do not fill these gaps with generic advice or assumptions): ${c.missing.join(', ')}\n` : ''}${history ? `\n${history}\n` : ''}
+RULES:
+- Every task cites exactly ONE source id from SOURCES in "source". No source, no task.
+- type: "fix" (a landing-page or product fix from bottleneck / fix: / screen: sources), "post" (publish a confirmed draft: or a Content Studio channel: post), "outreach" (talk to people in a confirmed place:), "content" (write content for a channel: or a draft:), "measure" (check the metric and what worked; source "metric").
+- COMMUNITY RULE: name a community only if it is a place: source, using its exact name. Never name any other subreddit, group, forum, Slack/Discord, newsletter or launch site.
+- Follow each place's rules exactly as stated in its source (e.g. post without a link).
+- Never invent statistics, percentages, prices, member or follower counts, testimonials, quotes or results, and never predict outcomes. Action quantities are fine ("message 5 founders", "reply to 3 posts").
+- ${budgetRule(g.budget) || `Budget: ${budgetLabel(g.budget)}.`}
+- Fix the landing-page bottleneck early in the plan before driving traffic, when a fix source exists.
+${history ? '- Lean toward the sources and task types that were done or got positive check-in notes last week; rework or drop what was skipped.\n' : ''}- End the week with one short "measure" task.
+
+Return JSON only, no markdown:
+{"days":[{"date":"${dates[0]}","tasks":[{"type":"fix","title":"under 80 chars","detail":"what exactly to do, under 240 chars","minutes":20,"source":"fix:1"}]}]}`
+}
+
+export const repairPrompt = (original: string): string =>
+  `${original}\n\nYour previous answer was cut off or was not valid JSON. Answer again with at most 2 tasks per day and each detail under 160 characters.`
+
+// ── Grounding filter ─────────────────────────────────────────────────────────
+const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9/]+/g, ' ').replace(/\s+/g, ' ').trim()
+const hostOf = (u: string) => { try { return new URL(u).hostname.toLowerCase().replace(/^(www|old|new|np|m)\./, '') } catch { return '' } }
+
+// Platforms that are themselves communities / launch sites — only usable if confirmed as a place
+const KNOWN_COMMUNITIES = ['indie hackers', 'hacker news', 'product hunt', 'designer news', 'growthhackers', 'lobsters', 'betalist', 'quora']
+// Name words must start upper-case; the community noun may be either case ("Founders Slack", "Founders slack")
+const NOUNS = ['slack', 'discord', 'community', 'group', 'forum', 'subreddit', 'newsletter', 'server', 'circle', 'skool']
+const COMMUNITY_NOUN = `(?:${NOUNS.flatMap(w => [w, w[0].toUpperCase() + w.slice(1)]).join('|')})`
+const NAMED_COMMUNITY = new RegExp(String.raw`\b((?:[A-Z0-9][\w&'.+-]*\s+){1,5})${COMMUNITY_NOUN}\b`, 'g')
+const LEADING_STOP = /^(?:(?:your|the|a|an|this|that|our|my|each|any|every|one|relevant|local|online|same|its|their|in|on|to|at|for|from|post|share|join|reply|comment|ask|message|dm|find|check|read)\s+)+/i
+// "a Facebook group", "your Email newsletter" — a platform, not a named community
+const PLATFORM_ONLY = /^(?:facebook|linkedin|reddit|whatsapp|telegram|discord|slack|google|email|e-mail|instagram|youtube|twitter|x)$/i
+const placeKeyOf = (u: string) => { try { const x = new URL(u); return hostOf(u) + x.pathname.replace(/\/+$/, '').toLowerCase() } catch { return '' } }
+const SUBREDDIT = /(?:^|[^\w])\/?r\/([A-Za-z0-9_]{2,})/g
+const URL_RE = /\bhttps?:\/\/[^\s)"'<>]+/gi
+
+function placeMatchesName(places: First100Place[], name: string): boolean {
+  const n = norm(name)
+  if (!n) return true
+  return places.some(p => { const pn = norm(p.name); return pn.includes(n) || n.includes(pn) })
+}
+
+// Communities a task names that aren't confirmed first-100 places ([] = fine)
+export function unconfirmedCommunities(text: string, places: First100Place[]): string[] {
+  const bad: string[] = []
+  // r/name
+  for (const m of text.matchAll(SUBREDDIT)) {
+    const sub = m[1].toLowerCase()
+    const ok = places.some(p => p.url.toLowerCase().includes(`/r/${sub}`) || norm(p.name).replace(/\s/g, '').includes(sub))
+    if (!ok) bad.push(`r/${m[1]}`)
+  }
+  // URLs: must be a confirmed place (same host, under its path)
+  for (const m of text.matchAll(URL_RE)) {
+    const u = m[0].replace(/[.,;:!?]+$/, '')
+    const key = placeKeyOf(u)
+    const ok = !!key && places.some(p => { const pk = placeKeyOf(p.url); return !!pk && (key === pk || key.startsWith(pk + '/')) })
+    if (!ok) bad.push(u)
+  }
+  // Known community platforms
+  const low = norm(text)
+  for (const k of KNOWN_COMMUNITIES) if (low.includes(k) && !placeMatchesName(places, k)) bad.push(k)
+  // "<Capitalised Name> Slack / Discord / group / forum / newsletter …"
+  for (const m of text.matchAll(NAMED_COMMUNITY)) {
+    const name = m[1].trim().replace(LEADING_STOP, '').trim()
+    if (!name || !/^[A-Z0-9]/.test(name) || PLATFORM_ONLY.test(name)) continue
+    if (!placeMatchesName(places, `${name} ${m[0].slice(m[1].length)}`) && !placeMatchesName(places, name)) bad.push(m[0].trim())
+  }
+  return [...new Set(bad)]
+}
+
+// Figures that state a fact or claim (stats, %, prices, counts, results, growth) — allowed only if
+// they appear in the sources. Action quantities and durations in instructions are fine.
+const DURATION = /^(?:sec|secs|seconds?|min|mins|minutes?|hrs?|hours?|days?|weeks?|months?)$/i
+const RESULT_NOUN = /^(?:users?|customers?|signups?|sign-ups?|subscribers?|members?|followers?|reviews?|downloads?|installs?|views?|impressions?|replies|upvotes?|likes?|clicks?|visitors?|visits?|leads?|sales?|conversions?|stars?|ratings?|sessions?|trials?|paying)$/i
+const ACTION = /\b(?:message|dm|email|e-mail|contact|reply(?:\s+to)?|respond(?:\s+to)?|comment(?:\s+on)?|interview|ask|invite|reach\s+out(?:\s+to)?|follow\s+up(?:\s+with)?|call|send|thank|tag|answer|onboard|survey|pick|choose|list|identify|welcome|help|nudge|ping|text|talk\s+to|write\s+to|shortlist|review|read)\s+(?:(?:to|with|the|your|top|first|last|newest|recent|existing|new|current|active|of)\s+)*$/i
+const SPEND = /\b(?:spend|allocate|budget|cap|up\s+to|max(?:imum)?|no\s+more\s+than)\s+(?:of\s+)?$/i
+const FIG = /([$₹€£]\s?)?(\d[\d,]*(?:\.\d+)?)(?:\s?(%|per\s?cent\b|x\b|k\b|m\b|b\b|lakh\b|crore\b))?(?:\s+([A-Za-z-]+))?/g
+
+const normFig = (s: string) => s.toLowerCase().replace(/[\s,]/g, '')
+
+export function unsourcedClaims(text: string, context: string, budget = 0): string[] {
+  const ctx = normFig(context)
+  const out: string[] = []
+  for (const m of text.matchAll(FIG)) {
+    const [, cur, num, unit, next] = m
+    const before = text.slice(0, m.index ?? 0)
+    const n = parseFloat(num.replace(/,/g, ''))
+    let claim: string | null = null
+    if (cur) {
+      // Money: an instruction to spend within the budget is fine; any other amount is a claim (a price, revenue…)
+      const withinBudget = budget > 0 && n <= budget && SPEND.test(before.slice(-40))
+      if (!withinBudget) claim = `${cur.trim()}${num}${unit ?? ''}`
+    } else if (unit) {
+      claim = `${num}${unit}`                                               // %, 3x, 10k, 2 lakh
+    } else if (/^(?:19|20)\d{2}$/.test(num) && !next?.match(DURATION)) {
+      claim = num                                                           // a year
+    } else if (next && DURATION.test(next)) {
+      claim = null                                                          // "spend 15 minutes"
+    } else if (next && RESULT_NOUN.test(next)) {
+      claim = ACTION.test(before.slice(-60)) ? null : `${num} ${next}`      // "interview 3 users" ok · "got 3 replies" not
+    }
+    if (claim && !ctx.includes(normFig(claim))) out.push(claim)
+  }
+  return out
+}
+
+export interface RawTask { type?: unknown; title?: unknown; detail?: unknown; minutes?: unknown; source?: unknown }
+export interface FilterCtx {
+  weekIndex: number
+  dates: string[]                 // the week's dates
+  sources: GoalSource[]
+  places: First100Place[]
+  budget: number
+  minutesPerDay: number
+  context: string                 // text the model was given (sources + goal) — figures in it are sourced
+  now?: string
+}
+
+export function filterGroundedTasks(rawDays: Array<{ date?: unknown; tasks?: unknown }>, c: FilterCtx): { days: GoalDay[]; dropped: { count: number; reasons: string[] } } {
+  const byId = new Map(c.sources.map(s => [s.id, s]))
+  const reasons: string[] = []
+  const drop = (title: string, why: string) => reasons.push(`"${clip(title, 60) || 'untitled'}": ${why}`)
+  const byDate = new Map<string, GoalTask[]>(c.dates.map(d => [d, []]))
+  const used = new Map<string, number>(c.dates.map(d => [d, 0]))
+
+  for (const day of Array.isArray(rawDays) ? rawDays : []) {
+    const date = typeof day?.date === 'string' ? day.date : ''
+    for (const t of (Array.isArray(day?.tasks) ? day.tasks : []) as RawTask[]) {
+      const title = clip(t?.title, 100), detail = clip(t?.detail, 300)
+      const text = `${title} ${detail}`
+      const type = t?.type as GoalTaskType
+      const srcId = typeof t?.source === 'string' ? t.source.trim() : ''
+      if (!byDate.has(date))              { drop(title, 'date outside this week'); continue }
+      if (!title)                          { drop(title, 'no title'); continue }
+      if (!TASK_TYPES.includes(type))      { drop(title, 'unknown task type'); continue }
+      const src = byId.get(srcId)
+      if (!src)                            { drop(title, `cites "${srcId || 'nothing'}", not a Markr source`); continue }
+      const communities = unconfirmedCommunities(text, c.places)
+      if (communities.length)              { drop(title, `names ${communities.join(', ')} — not in your confirmed first-100 places`); continue }
+      if (c.budget <= 0 && isPaidChannel({ name: text })) { drop(title, 'paid tactic with a ₹0 budget'); continue }
+      const claims = unsourcedClaims(text, c.context, c.budget)
+      if (claims.length)                   { drop(title, `states ${claims.join(', ')}, which isn't in Markr's data`); continue }
+
+      const list = byDate.get(date)!
+      if (list.length >= MAX_TASKS_PER_DAY) { drop(title, `more than ${MAX_TASKS_PER_DAY} tasks that day`); continue }
+      const mins = Math.min(Math.max(Math.round(Number(t?.minutes) || 15), 5), c.minutesPerDay)
+      const spent = used.get(date)!
+      if (list.length > 0 && spent + mins > c.minutesPerDay) { drop(title, `over your ${c.minutesPerDay} minutes that day`); continue }
+      used.set(date, spent + mins)
+      list.push({
+        id: `w${c.weekIndex + 1}-${date}-${list.length + 1}`, type, title, detail, minutes: mins,
+        source: { id: src.id, label: src.label, view: src.view },
+        status: 'todo',
+      })
+    }
+  }
+  return { days: c.dates.map(d => ({ date: d, tasks: byDate.get(d)! })), dropped: { count: reasons.length, reasons } }
+}
+
+// Context the figures check compares against: the sources plus the goal's own numbers and dates
+export function groundingContext(plan: GoalPlan, sources: GoalSource[]): string {
+  const g = plan.goal
+  return [
+    ...sources.map(s => s.text),
+    `${g.target} ${g.metric_label}`, `${g.start_value} ${g.metric_label}`, `${latestValue(plan).value} ${g.metric_label}`,
+    plan.start_date, plan.end_date, `₹${g.budget}`,
+    ...Object.values(plan.checkins ?? {}).map(c => `${c.value ?? ''} ${g.metric_label} ${c.note ?? ''}`),
+  ].join('\n')
+}
+
+export function parseWeek(json: any, plan: GoalPlan, index: number, sources: GoalSource[], places: First100Place[], missing: MissingInput[], now = new Date().toISOString()): GoalWeek {
+  if (!json || !Array.isArray(json.days)) throw new Error('the response had no days')
+  const dates = weekDates(plan, index)
+  const { days, dropped } = filterGroundedTasks(json.days, {
+    weekIndex: index, dates, sources, places, budget: plan.goal.budget, minutesPerDay: plan.goal.minutes_per_day,
+    context: groundingContext(plan, sources),
+  })
+  if (!days.some(d => d.tasks.length)) throw new Error(`no task survived the grounding check (${dropped.count} dropped)`)
+  const { start_date, end_date } = weekBounds(plan, index)
+  return { index, start_date, end_date, generated_at: now, missing_inputs: missing, dropped, days }
+}
+
+// ── Plan updates (return new objects) ────────────────────────────────────────
+export function addWeek(plan: GoalPlan, week: GoalWeek): GoalPlan {
+  return { ...plan, weeks: [...plan.weeks.filter(w => w.index !== week.index), week].sort((a, b) => a.index - b.index) }
+}
+
+export function setTaskStatus(plan: GoalPlan, taskId: string, status: GoalTaskStatus, now = new Date().toISOString()): GoalPlan {
+  return {
+    ...plan,
+    weeks: plan.weeks.map(w => ({ ...w, days: w.days.map(d => ({ ...d, tasks: d.tasks.map(t => t.id === taskId ? { ...t, status, updated_at: now } : t) })) })),
+  }
+}
+
+export function applyCheckin(plan: GoalPlan, date: string, value: number | null, note: string | null, now = new Date().toISOString()): GoalPlan {
+  const next: GoalPlan = {
+    ...plan,
+    checkins: { ...plan.checkins, [date]: { value: value !== null && Number.isFinite(value) ? value : null, note: clip(note, 140) || null, at: now } },
+  }
+  const measured = measuredFeasibility(next)
+  if (measured) next.feasibility_measured = measured
+  else delete next.feasibility_measured
+  return next
+}
+
+// Finished (end date passed or target reached) → moved to last_finished; replaces older history
+export function finishPlan(col: GoalPlanColumn, today: string, now = new Date().toISOString()): GoalPlanColumn {
+  const p = col.active
+  if (!p) return col
+  const st = planStatus(p, today)
+  return { active: null, last_finished: { ...p, status: 'finished', outcome: { final_value: st.latest, reached: st.reached, finished_at: now } } }
+}
+
+export function maybeFinish(col: GoalPlanColumn, today: string): GoalPlanColumn | null {
+  return col.active && planStatus(col.active, today).state === 'finished' ? finishPlan(col, today) : null
+}
+
+// Honest wording for a plan that's behind, with a concrete suggestion from the numbers
+export function behindMessage(plan: GoalPlan, today: string): { text: string; suggestion: string } | null {
+  const st = planStatus(plan, today)
+  if (st.state !== 'behind') return null
+  const g = plan.goal
+  const text = `You're at ${st.latest} ${g.metric_label} — the straight-line path would be about ${Math.round(st.expected)} by today.`
+  const suggestion = st.projected !== null && st.projected > g.start_value && st.projected < g.target
+    ? `At your current pace you'd reach about ${st.projected}. You could lower the target to ${st.projected}, or lean harder on the tasks your check-in notes say worked.`
+    : `Lean on the tasks your check-in notes say worked, and make sure the landing-page fixes are done before driving more traffic.`
+  return { text, suggestion }
+}
+
+export const missingLabel = (m: MissingInput) => MISSING_INFO[m].label
+
+// The Budget Planner's monthly budget saved with the GTM plan; null when it was never set
+export function readGtmBudget(gtmRaw: string | null | undefined): number | null {
+  const b = readGtm(gtmRaw).budget
+  return typeof b === 'number' && b >= 0 ? b : null
+}
+export { budgetLabel }

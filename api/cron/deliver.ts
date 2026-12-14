@@ -2,6 +2,12 @@ import type { VercelRequest, VercelResponse } from '@vercel/node'
 import { createClient } from '@supabase/supabase-js'
 // ".js" required: Vercel runs api/ as Node ESM (see tsconfig.api.json)
 import { stripLegacyProductTest } from '../_lib/brand.js'
+import { goalEmailSection, todayIn } from '../_lib/goalCore.js'
+import { getPlan, hasGoalPlan } from '../_lib/plan.js'
+
+// Only what the daily email needs — never select('*'), which would pull screenshot_images
+// (large base64) for every user on every run
+const DELIVERY_APP_COLUMNS = 'id, name, category, pillars, brand_voice, goal_plan'
 
 const RESEND_API = 'https://api.resend.com/emails'
 const FROM       = 'Markr <markr@journaljoy.org>'
@@ -72,7 +78,7 @@ Output ONLY valid JSON:
 }
 
 // ── Build HTML email ──────────────────────────────────────────────────────────
-function buildEmail(appName: string, posts: any[], userEmail: string): string {
+function buildEmail(appName: string, posts: any[], userEmail: string, goalHtml = ''): string {
   const today = new Date().toLocaleDateString('en-IN', { weekday:'long', day:'numeric', month:'long' })
 
   const postHTML = posts.map(p => `
@@ -127,6 +133,9 @@ function buildEmail(appName: string, posts: any[], userEmail: string): string {
       Today's content for ${appName}
     </h1>
     <p style="font-size:14px;color:rgba(255,255,255,.45);margin:0 0 28px;">${today} · 3 posts ready to publish</p>
+
+    <!-- Today's goal tasks (only with an active goal plan, Pro / guest Pro) -->
+    ${goalHtml}
 
     <!-- Posts -->
     ${postHTML}
@@ -350,7 +359,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       // Get app data
       const { data: app, error: appError } = await supabase
         .from('markr_apps')
-        .select('*')
+        .select(DELIVERY_APP_COLUMNS)
         .eq('id', pref.app_id)
         .eq('user_id', pref.user_id)
         .single()
@@ -364,6 +373,21 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const posts = await generateContent(app)
       console.log(`Generated ${posts.length} posts, sending to ${pref.email}...`)
 
+      // "Today's goal tasks" — only with an active plan, and only while the user is still Pro / guest Pro.
+      // The plan check uses the account's email (the PRO_EMAILS override), not the delivery address.
+      let goalHtml = ''
+      const goal = (app as any).goal_plan?.active
+      if (goal?.status === 'active') {
+        try {
+          const { data: u } = await supabase.auth.admin.getUserById(pref.user_id)
+          const plan = await getPlan(supabase, pref.user_id, u?.user?.email ?? '')
+          if (hasGoalPlan(plan)) goalHtml = goalEmailSection(goal, todayIn(goal.tz), `${APP_URL}/app`)
+          console.log(`[goal-email] ${app.name}: plan=${plan} tasks=${goalHtml ? 'yes' : 'none'}`)
+        } catch (e) {
+          console.error('[goal-email] skipped:', (e as Error).message)   // never block the daily email
+        }
+      }
+
       // Send email
       const emailRes = await fetch(RESEND_API, {
         method: 'POST',
@@ -375,7 +399,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           from:    FROM,
           to:      [pref.email],
           subject: `Your ${app.name} content plan for today 🚀`,
-          html:    buildEmail(app.name, posts, pref.email),
+          html:    buildEmail(app.name, posts, pref.email, goalHtml),
         }),
       })
 

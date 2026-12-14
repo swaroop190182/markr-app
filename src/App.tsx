@@ -10,6 +10,7 @@ import ContentStudio from './views/ContentStudio'
 import Strategy from './views/Strategy'
 import Calendar from './views/Calendar'
 import Insights from './views/Insights'
+import GoalPlanView from './views/GoalPlan'
 import Admin from './views/Admin'
 import Auth from './views/Auth'
 import Landing from './views/Landing'
@@ -92,6 +93,7 @@ function AppInner({ session }: { session: Session }) {
           {view === 'strategy'  && <Strategy />}
           {view === 'calendar'  && <Calendar />}
           {view === 'insights'  && <Insights onUpgrade={() => setShowUpgrade(true)} onEditApp={id => setEditAppId(id)} />}
+          {view === 'goal'      && <GoalPlanView onUpgrade={() => setShowUpgrade(true)} onEditApp={id => setEditAppId(id)} />}
           {view === 'admin'     && <Admin />}
         </main>
       </div>

@@ -168,7 +168,17 @@ export interface AppData {
   screenshot_vision?: ScreenshotVision | null
   // Founder-stated intent — injected as the goal that evidence is compared against
   founder_brief?: FounderBrief | null
+  // Goal plan: the active day-by-day plan toward a growth goal + the last finished one
+  goal_plan?: GoalPlanColumn | null
 }
+
+// Goal plan shapes live in api/_lib/goalCore.ts so the daily-email cron can use them
+// without importing from src/ (same pattern as api/_lib/bottleneck.ts)
+export type {
+  GoalPlanColumn, GoalPlan, GoalSetup, GoalMetric, Feasibility, FeasibilityLabel,
+  GoalWeek, GoalDay, GoalTask, GoalTaskType, GoalTaskStatus, GoalCheckin, MissingInput,
+} from '../../api/_lib/goalCore.ts'
+import type { GoalPlanColumn } from '../../api/_lib/goalCore.ts'
 
 export type ScreenLabel = 'home' | 'onboarding' | 'paywall' | 'results' | 'other'
 export const SCREEN_LABELS: ScreenLabel[] = ['home', 'onboarding', 'paywall', 'results', 'other']
@@ -236,7 +246,7 @@ export interface PostHistoryEntry {
   visuals?: string  // extracted VISUAL: lines, for Instagram anti-repetition
 }
 
-export type ViewType = 'overview' | 'marketing' | 'studio' | 'strategy' | 'calendar' | 'insights' | 'admin'
+export type ViewType = 'overview' | 'marketing' | 'studio' | 'strategy' | 'calendar' | 'insights' | 'goal' | 'admin'
 
 export interface AgentPost {
   caption: string

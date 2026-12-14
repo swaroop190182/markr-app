@@ -3,30 +3,10 @@ import { createClient } from '@supabase/supabase-js'
 // ".js" is required: package.json is "type": "module", so Vercel runs this as Node ESM,
 // which only resolves relative imports with an explicit extension (TS maps .js → .ts).
 import { normalizeSourceUrl, keepSourcedFacts, fillWebsitesFromResults, keepReturnedPlaces, type FactStats, type ReturnedResult } from './_lib/sources.js'
+// Plan lookup (PRO_EMAILS override + markr_subscriptions) is shared with the daily-email cron
+import { getPlan, type PlanKey } from './_lib/plan.js'
 
-type PlanKey = 'free' | 'analysis' | 'content' | 'guest_pro' | 'pro'
 const RATE_LIMITS: Record<PlanKey, number> = { free: 5, analysis: 10, content: 30, guest_pro: 30, pro: 50 }
-
-function isProEmail(email: string): boolean {
-  const PRO = (process.env.PRO_EMAILS ?? 'swaroop.raghu@gmail.com,swaroop.82@gmail.com')
-    .split(',').map(e => e.trim().toLowerCase())
-  return PRO.includes(email.toLowerCase())
-}
-
-async function getPlan(supabase: any, userId: string, email: string): Promise<PlanKey> {
-  if (isProEmail(email)) return 'pro'
-  // Check DB subscription — covers all paid/admin-granted plans
-  const { data } = await supabase
-    .from('markr_subscriptions')
-    .select('plan, status')
-    .eq('user_id', userId)
-    .single()
-  if (data?.status === 'active') {
-    const p = data.plan as string
-    if (p in RATE_LIMITS) return p as PlanKey
-  }
-  return 'free'
-}
 
 async function checkRateLimit(supabase: any, userId: string, plan: PlanKey): Promise<{ allowed: boolean; remaining: number }> {
   const today = new Date().toISOString().split('T')[0]

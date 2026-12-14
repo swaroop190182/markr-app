@@ -1,13 +1,14 @@
 import { useStore } from '../lib/store'
 import type { ViewType } from '../types'
 
-const NAV_ITEMS: { view: ViewType; icon: string; label: string; badge?: number }[] = [
+const NAV_ITEMS: { view: ViewType; icon?: string; emoji?: string; label: string; badge?: number }[] = [
   { view: 'overview',  icon: 'ti-layout-dashboard', label: 'Overview' },
   { view: 'marketing', icon: 'ti-speakerphone',      label: 'Marketing' },
   { view: 'studio',    icon: 'ti-sparkles',          label: 'Content Studio' },
   { view: 'strategy', icon: 'ti-target',             label: 'Positioning' },
   { view: 'calendar', icon: 'ti-calendar',          label: 'Calendar', badge: 12 },
   { view: 'insights', icon: 'ti-telescope',         label: 'Insights & Analysis' },
+  { view: 'goal',     emoji: '🎯',                  label: 'Goal plan' },   // Pro / guest Pro; others see an upgrade card
 ]
 
 interface Props {
@@ -77,7 +78,9 @@ export default function Sidebar({ onAddApp, onEditApp, onSignOut, onUpgrade, onC
               if (view !== item.view) (e.currentTarget as HTMLElement).style.background = 'transparent'
             }}
           >
-            <i className={`ti ${item.icon}`} style={{ fontSize: 15 }} />
+            {item.emoji
+              ? <span aria-hidden style={{ fontSize: 14, width: 15, textAlign: 'center' }}>{item.emoji}</span>
+              : <i className={`ti ${item.icon}`} style={{ fontSize: 15 }} />}
             <span style={{ flex: 1 }}>{item.label}</span>
             {item.badge && (
               <span style={{

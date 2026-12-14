@@ -7,6 +7,7 @@ import { formatInstagramCount } from '../lib/instagram'
 import { matchesCompetitor, domainOf, readCompetitive } from '../lib/founder'
 import { competitorWebsite } from '../lib/competitors'
 import DeliverySettings from './DeliverySettings'
+import GoalTodayCard from '../components/GoalTodayCard'
 
 
 function pickBiggestLever(dimensions: any[]) {
@@ -685,6 +686,9 @@ Return ONLY this JSON, no markdown:
           </button>
         </div>
       )}
+
+      {/* Today's goal-plan tasks — renders nothing without an active plan */}
+      <GoalTodayCard />
 
       <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:16, marginBottom:16 }}>
 
