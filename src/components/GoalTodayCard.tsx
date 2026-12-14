@@ -3,6 +3,7 @@
 import { useStore } from '../lib/store'
 import { Card, CardHeader } from './ui'
 import { readGoalColumn, todayIn, todaysTasks, planStatus, nextWeekDue, setTaskStatus, maybeFinish, stripSourceIds, tagsForTask, confirmedPlaces, TASK_TAG_TEXT } from '../lib/goal'
+import { setStudioIntent, isChannelId } from '../lib/channels'
 import type { GoalTask } from '../types'
 
 const TYPE_ICON: Record<GoalTask['type'], string> = { fix: '🔧', post: '📣', outreach: '✉️', content: '✍️', measure: '📊' }
@@ -50,6 +51,12 @@ export default function GoalTodayCard() {
                   {stripSourceIds(t.title)} <span style={{ fontWeight: 400, color: 'var(--text3)' }}>· ~{t.minutes} min</span>
                   {tagsForTask(t, places).map(tag => <span key={tag} style={{ marginLeft: 6, fontSize: 10, fontWeight: 600, color: 'var(--amber)' }}>{TASK_TAG_TEXT[tag]}</span>)}
                 </span>
+                {isChannelId(t.channel) && !done && (
+                  <button style={{ ...link, fontSize: 11 }} onClick={() => {
+                    setStudioIntent({ appId: app.id, channel: t.channel as any, ...(t.topic ? { pillar: t.topic.pillar, ...(t.topic.idea ? { idea: t.topic.idea } : {}) } : {}) })
+                    setView('studio')
+                  }}>Open Content Studio →</button>
+                )}
                 <button style={tick(!done)} onClick={() => setStatus(t, done ? 'todo' : 'done')}>{done ? 'Undo' : 'Done'}</button>
                 {!done && <button style={tick(false)} onClick={() => setStatus(t, skipped ? 'todo' : 'skipped')}>{skipped ? 'Undo' : 'Skip'}</button>}
               </div>

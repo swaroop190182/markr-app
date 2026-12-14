@@ -8,7 +8,7 @@
 // is a paid tactic at ₹0, or states a figure (a fact or claim) that isn't in the sources.
 
 import type { AppData, ViewType } from '../types'
-import type { GoalPlan, GoalPlanColumn, GoalSetup, GoalTask, GoalTaskType, GoalTaskStatus, GoalTaskTag, GoalWeek, GoalDay, MissingInput } from '../../api/_lib/goalCore.ts'
+import type { GoalPlan, GoalPlanColumn, GoalSetup, GoalTask, GoalTaskType, GoalTaskStatus, GoalTaskTag, GoalWeek, GoalDay, GoalPostingFit, MissingInput } from '../../api/_lib/goalCore.ts'
 import {
   stripSourceIds, feasibility, measuredFeasibility, weekBounds, weekCount, addDays, endDateFor, planStatus, latestValue, FEASIBILITY_TEXT,
 } from '../../api/_lib/goalCore.ts'
@@ -17,7 +17,7 @@ import { sourcedCompetitorFacts } from './competitors.ts'
 import { readCompetitive } from './founder.ts'
 import { budgetRule, budgetLabel, isPaidChannel, readGtm } from './gtm.ts'
 import { realBottleneck } from './bottleneck.ts'
-import { marketingChannelToId, type ChannelId } from './channels.ts'
+import { marketingChannelToId, isChannelId, CHANNEL_LABEL, type ChannelId } from './channels.ts'
 
 export * from '../../api/_lib/goalCore.ts'
 
@@ -72,20 +72,17 @@ export const MISSING_INFO: Record<MissingInput, { label: string; action: string;
   competitor_facts: { label: 'No sourced competitor facts — tasks won\'t mention competitors.',            action: 'Run Competitive Intelligence', view: 'insights' },
 }
 
-const CHANNEL_LABEL: Record<ChannelId, string> = {
-  instagram: 'Instagram', linkedin: 'LinkedIn', twitter: 'Twitter / X', youtube: 'YouTube Shorts',
-  facebook: 'Facebook', whatsapp: 'WhatsApp', email: 'Email newsletter', reddit: 'Reddit',
-}
-
 const clip = (s: unknown, n: number) => { const t = typeof s === 'string' ? s.replace(/\s+/g, ' ').trim() : ''; return t.length <= n ? t : t.slice(0, n - 1).trimEnd() + '…' }
 
 export function confirmedPlaces(app: AppData): First100Place[] {
   return readFirst100(app.gtm_analysis)?.places ?? []
 }
 
-export function buildGoalSources(app: AppData, budget: number): { sources: GoalSource[]; missing: MissingInput[]; places: First100Place[] } {
+// `excluded`: confirmed places left out because they're paid / members-only and the budget is ₹0
+export function buildGoalSources(app: AppData, budget: number, postOn: ChannelId[] = []): { sources: GoalSource[]; missing: MissingInput[]; places: First100Place[]; excluded: string[] } {
   const sources: GoalSource[] = []
   const missing: MissingInput[] = []
+  const excluded: string[] = []
 
   // Landing page: real bottleneck (only a dimension below 7) + AI priority fixes
   const ua = app.url_analysis
@@ -120,6 +117,7 @@ export function buildGoalSources(app: AppData, budget: number): { sources: GoalS
   const order = places.map((p, i) => ({ p, n: i + 1 })).sort((a, b) => Number(!!a.p.possibly_inactive) - Number(!!b.p.possibly_inactive))
   for (const { p, n } of order) {
     const tags = placeTags(p)
+    if (budget <= 0 && tags.includes('paid_community')) { excluded.push(p.name); continue }   // costs money to join
     const rules = p.rules?.value ? ` Rules: ${clip(p.rules.value, 160)}.` : ''
     const link = p.no_link ? ' Post WITHOUT a link (rules don\'t clearly allow promotion).' : ''
     const flags = (tags.includes('inactive') ? ' POSSIBLY INACTIVE — use on at most one day this week, and prefer active places.' : '')
@@ -130,18 +128,23 @@ export function buildGoalSources(app: AppData, budget: number): { sources: GoalS
       text: `Ready draft for ${p.name} (place:${n}): "${clip(p.draft, 200)}"${flags}` })
   }
 
-  // Content Studio channels: GTM-recommended (free ones only at ₹0) + channels already used
+  // Content Studio channels: GTM-recommended, channels already used, and the ones the founder posts on.
+  // Organic posting is free, so a channel stays even when the Marketing plan's version of it was paid
+  // (e.g. "LinkedIn Ads") — at ₹0 it's organic posts only; paid ads are excluded by the filter.
   const gtm = readGtm(app.gtm_analysis)
   const channels = new Map<ChannelId, string>()
   for (const ch of Array.isArray(gtm.channels) ? gtm.channels : []) {
-    if (budget <= 0 && isPaidChannel(ch)) continue
     const id = marketingChannelToId(ch?.name ?? '')
-    if (id && !channels.has(id)) channels.set(id, ch?.firstAction ? `recommended in your Marketing plan; first action: ${clip(ch.firstAction, 160)}` : 'recommended in your Marketing plan')
+    if (!id || channels.has(id)) continue
+    const why = budget <= 0 && isPaidChannel(ch)
+      ? 'in your Marketing plan as a paid channel — at ₹0, organic posts only (no ads, boosts or sponsorships)'
+      : 'recommended in your Marketing plan'
+    channels.set(id, ch?.firstAction ? `${why}; first action: ${clip(ch.firstAction, 160)}` : why)
   }
   for (const h of app.post_history ?? []) {
-    const id = h?.channel as ChannelId
-    if (id && id in CHANNEL_LABEL && !channels.has(id)) channels.set(id, 'you already post here with Content Studio')
+    if (isChannelId(h?.channel) && !channels.has(h.channel)) channels.set(h.channel, 'you already post here with Content Studio')
   }
+  for (const id of postOn) if (!channels.has(id)) channels.set(id, 'you post here (goal plan setup)')
   for (const [id, why] of channels) sources.push({ id: `channel:${id}`, label: `Content Studio: ${CHANNEL_LABEL[id]}`, name: CHANNEL_LABEL[id], view: 'studio', text: `${CHANNEL_LABEL[id]} — ${why}` })
 
   // Sourced competitor facts only (live search / App Store)
@@ -154,7 +157,172 @@ export function buildGoalSources(app: AppData, budget: number): { sources: GoalS
   if (!factN) missing.push('competitor_facts')
 
   sources.push({ id: 'metric', label: 'Your daily check-in', name: 'your check-in', view: 'goal', text: 'The goal metric and your daily check-ins (for measure tasks).' })
-  return { sources, missing, places }
+  return { sources, missing, places, excluded }
+}
+
+// ── Regular posting — scheduled in code, no AI call per post ─────────────────
+// Usual posts per week and minutes per post (generate in Content Studio → review → post).
+export const POSTING: Record<ChannelId, { min: number; max: number; minutes: number }> = {
+  linkedin:  { min: 2, max: 3, minutes: 15 },
+  twitter:   { min: 3, max: 4, minutes: 10 },
+  instagram: { min: 3, max: 3, minutes: 20 },
+  facebook:  { min: 2, max: 3, minutes: 10 },
+  whatsapp:  { min: 2, max: 3, minutes: 5 },
+  youtube:   { min: 1, max: 2, minutes: 30 },
+  email:     { min: 1, max: 1, minutes: 25 },
+  reddit:    { min: 1, max: 2, minutes: 15 },
+}
+export const POSTS_PER_DAY = 2      // posting tasks on one day, so other tasks still fit
+const POST_SHARE = 0.6              // share of a day's minutes posting may use in a newly planned week
+
+export const goalChannels = (g: Pick<GoalSetup, 'channels'>): ChannelId[] => (g.channels ?? []).filter(isChannelId)
+
+// Setup prefill: channels from the Marketing plan (paid ones too — organic posting is free) + Content Studio history
+export function defaultGoalChannels(app: Pick<AppData, 'gtm_analysis' | 'post_history'>): ChannelId[] {
+  const out: ChannelId[] = []
+  const gtm = readGtm(app.gtm_analysis)
+  for (const ch of Array.isArray(gtm.channels) ? gtm.channels : []) {
+    const id = marketingChannelToId(ch?.name ?? '')
+    if (id && !out.includes(id)) out.push(id)
+  }
+  for (const h of app.post_history ?? []) if (isChannelId(h?.channel) && !out.includes(h.channel)) out.push(h.channel)
+  return out
+}
+
+// Content pillars (and their saved post ideas) from Markr's data: Content Studio's pillar suggestions, else the app's pillars
+export interface ContentTopic { pillar: string; ideas: string[] }
+export function contentTopics(app: Pick<AppData, 'pillar_suggestions' | 'pillars'>): ContentTopic[] {
+  const ps = app.pillar_suggestions
+  if (ps && typeof ps === 'object' && !Array.isArray(ps)) {
+    const t = Object.entries(ps).filter(([k]) => k.trim()).map(([k, v]) => ({ pillar: k.trim(), ideas: (Array.isArray(v) ? v : []).filter(x => typeof x === 'string' && x.trim()) }))
+    if (t.length) return t
+  }
+  return (app.pillars ?? []).filter(p => typeof p === 'string' && p.trim()).map(p => ({ pillar: p.trim(), ideas: [] }))
+}
+
+export interface DayLoad { minutes: number; tasks: number }
+
+// Spread each channel's posts across the days so no day goes over its minutes or task cap. Starts at
+// the usual maximum per channel and steps down (first to the usual minimum, then below it) until all fit.
+export function fitPosting(channels: ChannelId[], dates: string[], minutesPerDay: number, load: Map<string, DayLoad> = new Map(), share = POST_SHARE): { slots: Map<string, ChannelId[]>; fit: GoalPostingFit[] } {
+  const D = dates.length
+  const chans = channels.filter((c, i) => isChannelId(c) && channels.indexOf(c) === i)
+  const usual = (c: ChannelId) => {
+    const s = D / 7, min = Math.max(1, Math.round(POSTING[c].min * s))
+    return { min, max: Math.max(min, Math.round(POSTING[c].max * s)) }
+  }
+  const mins = (c: ChannelId) => Math.min(POSTING[c].minutes, minutesPerDay)
+  const biggest = Math.max(0, ...chans.map(mins))
+  const cap = Math.min(minutesPerDay, Math.max(Math.round(minutesPerDay * share), biggest))
+  const counts = new Map(chans.map(c => [c, D ? usual(c).max : 0]))
+
+  const place = () => {
+    const rem = dates.map(d => cap - (load.get(d)?.minutes ?? 0))
+    const room = dates.map(d => Math.min(POSTS_PER_DAY, MAX_TASKS_PER_DAY - (load.get(d)?.tasks ?? 0)))
+    const slots: ChannelId[][] = dates.map(() => [])
+    const unplaced: ChannelId[] = []
+    const order = [...chans].sort((a, b) => counts.get(b)! - counts.get(a)!)   // most frequent first: they need the spread
+    for (const c of order) {
+      const n = counts.get(c)!, ci = chans.indexOf(c)
+      for (let k = 0; k < n; k++) {
+        const ideal = (ci + Math.round((k * D) / n)) % D
+        const ok = (d: number) => !slots[d].includes(c) && rem[d] >= mins(c) && room[d] > 0
+        const near = (off: number) => (ideal + (off % 2 ? (off + 1) / 2 : -off / 2) + D * 2) % D   // ideal, +1, -1, +2, …
+        let day = -1
+        for (let off = 0; off < 3 && day < 0; off++) if (ok(near(off)) && !slots[near(off)].length) day = near(off)   // an empty day close by first
+        for (let off = 0; off < D * 2 && day < 0; off++) if (ok(near(off))) day = near(off)
+        if (day < 0) { unplaced.push(c); continue }
+        slots[day].push(c); rem[day] -= mins(c); room[day]--
+      }
+    }
+    return { slots, unplaced }
+  }
+
+  for (;;) {
+    const { slots, unplaced } = place()
+    if (!unplaced.length || ![...counts.values()].some(n => n > 0)) {
+      return {
+        slots: new Map(dates.map((d, i) => [d, chans.filter(c => slots[i].includes(c))])),
+        fit: chans.map(c => ({ channel: c, planned: slots.reduce((n, s) => n + Number(s.includes(c)), 0), usual_min: usual(c).min, usual_max: usual(c).max })),
+      }
+    }
+    // Step down: a channel still above its usual minimum first (the one furthest above); then the channel
+    // with the most posts (ties: the longer post), so no single channel is starved
+    const above = chans.filter(c => counts.get(c)! > usual(c).min).sort((a, b) => (counts.get(b)! - usual(b).min) - (counts.get(a)! - usual(a).min))[0]
+    const c = above ?? chans.filter(x => counts.get(x)! > 0).sort((a, b) => counts.get(b)! - counts.get(a)! || mins(b) - mins(a))[0]
+    counts.set(c, counts.get(c)! - 1)
+  }
+}
+
+const POST_TITLE: Record<ChannelId, string> = {
+  linkedin: "Generate today's LinkedIn post → review → post",
+  twitter: "Generate today's X post → review → post",
+  instagram: "Generate today's Instagram post → review → post",
+  facebook: "Generate today's Facebook post → review → post",
+  whatsapp: "Generate today's WhatsApp update → review → share",
+  youtube: "Generate today's YouTube Short script → review → post",
+  email: "Generate this week's newsletter → review → send",
+  reddit: "Generate today's Reddit post → review → post",
+}
+
+// The posting tasks for some days of a week. The topic rotates through the content pillars.
+export function postingTasks(c: {
+  weekIndex: number; dates: string[]; channels: ChannelId[]; minutesPerDay: number; budget: number
+  topics: ContentTopic[]; load?: Map<string, DayLoad>; share?: number
+}): { byDate: Map<string, GoalTask[]>; fit: GoalPostingFit[] } {
+  const { slots, fit } = fitPosting(c.channels, c.dates, c.minutesPerDay, c.load, c.share)
+  const byDate = new Map<string, GoalTask[]>()
+  let k = c.weekIndex * 7
+  for (const date of c.dates) {
+    byDate.set(date, (slots.get(date) ?? []).map(ch => {
+      const t = c.topics.length ? c.topics[k % c.topics.length] : null
+      const idea = t?.ideas.length ? t.ideas[Math.floor(k / c.topics.length) % t.ideas.length] : undefined
+      k++
+      const label = CHANNEL_LABEL[ch]
+      const how = `Open Content Studio (${label} is preselected), generate it, edit it into your own words, then post it yourself.`
+      const detail = (t
+        ? `Content pillar: ${t.pillar}${idea ? ` — idea: "${clip(idea, 120)}"` : ''}. ${how}`
+        : `Markr has no content pillars for this app yet — pick today's angle in Content Studio. ${how}`)
+        + (c.budget <= 0 ? ' Organic only — no ads or boosting.' : '')
+      return {
+        id: `w${c.weekIndex + 1}-${date}-p-${ch}`, type: 'post' as const, title: POST_TITLE[ch], detail,
+        minutes: Math.min(POSTING[ch].minutes, c.minutesPerDay),
+        source: { id: `channel:${ch}`, label: `Content Studio: ${label}`, view: 'studio' },
+        status: 'todo' as const, channel: ch,
+        ...(t ? { topic: { pillar: t.pillar, ...(idea ? { idea: clip(idea, 200) } : {}) } } : {}),
+      }
+    }))
+  }
+  return { byDate, fit }
+}
+
+const isPostingTask = (t: GoalTask) => !!t.channel
+
+// Add regular posting to the rest of an already-planned week (from `fromDate`), around its existing
+// tasks — no AI call. Does nothing when the rest of the week already has posting tasks.
+export function addPostingToWeek(plan: GoalPlan, index: number, fromDate: string, topics: ContentTopic[]): { plan: GoalPlan; added: number } {
+  const week = plan.weeks.find(w => w.index === index)
+  const channels = goalChannels(plan.goal)
+  if (!week || !channels.length) return { plan, added: 0 }
+  const days = week.days.filter(d => d.date >= fromDate)
+  if (!days.length || days.some(d => d.tasks.some(isPostingTask))) return { plan, added: 0 }
+  const load = new Map(days.map(d => [d.date, { minutes: d.tasks.reduce((n, t) => n + t.minutes, 0), tasks: d.tasks.length }]))
+  const { byDate, fit } = postingTasks({ weekIndex: index, dates: days.map(d => d.date), channels, minutesPerDay: plan.goal.minutes_per_day, budget: plan.goal.budget, topics, load, share: 1 })
+  let added = 0
+  const nextWeek: GoalWeek = {
+    ...week, posting: fit,
+    days: week.days.map(d => { const extra = byDate.get(d.date) ?? []; added += extra.length; return extra.length ? { ...d, tasks: [...d.tasks, ...extra] } : d }),
+  }
+  return { plan: addWeek(plan, nextWeek), added }
+}
+
+// "LinkedIn 3× (usual 2–3) · Instagram 2× (usual 3 — fewer to fit 30 min/day)"
+export function postingFitText(fit: GoalPostingFit[], minutesPerDay: number): string {
+  return fit.map(f => {
+    const usual = f.usual_min === f.usual_max ? `${f.usual_min}` : `${f.usual_min}–${f.usual_max}`
+    const label = isChannelId(f.channel) ? CHANNEL_LABEL[f.channel] : f.channel
+    return `${label} ${f.planned}×${f.planned < f.usual_min ? ` (usual ${usual} — fewer to fit ${minutesPerDay} min/day)` : ''}`
+  }).join(' · ')
 }
 
 // Anything besides the check-in to build tasks from?
@@ -200,19 +368,29 @@ export function lastWeekSummary(plan: GoalPlan, beforeIndex: number): string {
   return lines.join('\n')
 }
 
-export function weekPrompt(c: { app: Pick<AppData, 'name' | 'category'>; plan: GoalPlan; index: number; sources: GoalSource[]; missing: MissingInput[] }): string {
+export function weekPrompt(c: { app: Pick<AppData, 'name' | 'category'>; plan: GoalPlan; index: number; sources: GoalSource[]; missing: MissingInput[]; scheduled?: Map<string, GoalTask[]> }): string {
   const { plan, index } = c
   const g = plan.goal
   const dates = weekDates(plan, index)
   const latest = latestValue(plan).value
   const f = plan.feasibility_measured ?? plan.feasibility
   const history = lastWeekSummary(plan, index)
+  const sched = c.scheduled ?? new Map<string, GoalTask[]>()
+  const schedChannels = [...new Set([...sched.values()].flat().map(t => t.channel).filter(isChannelId))]
+  const left = (d: string) => {
+    const ts = sched.get(d) ?? []
+    return { minutes: g.minutes_per_day - ts.reduce((n, t) => n + t.minutes, 0), tasks: MAX_TASKS_PER_DAY - ts.length }
+  }
+  const dayLine = (d: string) => {
+    const ts = sched.get(d) ?? [], l = left(d)
+    return `${d} (${weekday(d)})${ts.length ? ` — already scheduled: ${ts.map(t => `${CHANNEL_LABEL[t.channel as ChannelId]} post (${t.minutes} min)`).join(', ')}; left: ${Math.max(0, l.minutes)} min, up to ${Math.max(0, l.tasks)} task(s)` : ''}`
+  }
   return `Plan week ${index + 1} of ${weekCount(plan)} of a ${g.duration_days}-day plan toward a growth goal for ${c.app.name}, a ${c.app.category} app.
 
 GOAL: ${g.target} ${g.metric_label} by ${plan.end_date} (started at ${g.start_value}, now ${latest}). Feasibility: ${FEASIBILITY_TEXT[f.label]} — ${f.text}.
-TIME: about ${g.minutes_per_day} minutes per day. Plan 1–${MAX_TASKS_PER_DAY} tasks per day whose minutes add up to at most ${g.minutes_per_day}.
-DAYS: ${dates.map(d => `${d} (${weekday(d)})`).join(', ')}
-
+TIME: about ${g.minutes_per_day} minutes per day. Plan up to ${MAX_TASKS_PER_DAY} tasks per day whose minutes add up to at most ${g.minutes_per_day}${schedChannels.length ? ', counting the posts already scheduled that day' : ''}.
+DAYS: ${schedChannels.length ? '\n' + dates.map(d => `- ${dayLine(d)}`).join('\n') : dates.map(d => `${d} (${weekday(d)})`).join(', ')}
+${schedChannels.length ? `REGULAR POSTING is already scheduled by Markr on ${schedChannels.map(ch => CHANNEL_LABEL[ch]).join(', ')}. Do NOT add post or content tasks for these channels; plan the other work around them.\n` : ''}
 SOURCES — Markr's own data for this app, the ONLY material you may use:
 ${c.sources.map(s => `[${s.id}] ${s.text}`).join('\n')}
 ${c.missing.length ? `\nNOT AVAILABLE (do not fill these gaps with generic advice or assumptions): ${c.missing.join(', ')}\n` : ''}${history ? `\n${history}\n` : ''}
@@ -341,15 +519,18 @@ export interface FilterCtx {
   minutesPerDay: number
   context: string                 // text the model was given (sources + goal) — figures in it are sourced
   now?: string
+  scheduled?: Map<string, GoalTask[]>   // posting tasks placed in code; they count toward each day's caps
 }
 
 export function filterGroundedTasks(rawDays: Array<{ date?: unknown; tasks?: unknown }>, c: FilterCtx): { days: GoalDay[]; dropped: { count: number; reasons: string[] } } {
   const byId = new Map(c.sources.map(s => [s.id, s]))
   const reasons: string[] = []
   const drop = (title: string, why: string) => reasons.push(`"${clip(title, 60) || 'untitled'}": ${why}`)
-  const byDate = new Map<string, GoalTask[]>(c.dates.map(d => [d, []]))
+  const pre = (d: string) => c.scheduled?.get(d) ?? []
+  const byDate = new Map<string, GoalTask[]>(c.dates.map(d => [d, [...pre(d)]]))
   const inactiveDays = new Map<number, string>()   // possibly-inactive place → the one day it's planned on
-  const used = new Map<string, number>(c.dates.map(d => [d, 0]))
+  const used = new Map<string, number>(c.dates.map(d => [d, pre(d).reduce((n, t) => n + t.minutes, 0)]))
+  const scheduledChannels = new Set(c.dates.flatMap(d => pre(d).map(t => `channel:${t.channel}`)))
 
   for (const day of Array.isArray(rawDays) ? rawDays : []) {
     const date = typeof day?.date === 'string' ? day.date : ''
@@ -367,6 +548,11 @@ export function filterGroundedTasks(rawDays: Array<{ date?: unknown; tasks?: unk
       const communities = unconfirmedCommunities(text, c.places)
       if (communities.length)              { drop(title, `names ${communities.join(', ')} — not in your confirmed first-100 places`); continue }
       if (c.budget <= 0 && isPaidChannel({ name: text })) { drop(title, 'paid tactic with a ₹0 budget'); continue }
+      if (c.budget <= 0 && src.tags?.includes('paid_community')) { drop(title, 'paid / members-only community with a ₹0 budget'); continue }
+      if (scheduledChannels.has(src.id) && (type === 'post' || type === 'content')) {
+        const ch = src.id.slice('channel:'.length)
+        drop(title, `regular ${isChannelId(ch) ? CHANNEL_LABEL[ch] : src.label} posting is already scheduled`); continue
+      }
       const claims = unsourcedClaims(text, c.context, c.budget)
       if (claims.length)                   { drop(title, `states ${claims.join(', ')}, which isn't in Markr's data`); continue }
 
@@ -404,16 +590,26 @@ export function groundingContext(plan: GoalPlan, sources: GoalSource[]): string 
   ].join('\n')
 }
 
-export function parseWeek(json: any, plan: GoalPlan, index: number, sources: GoalSource[], places: First100Place[], missing: MissingInput[], now = new Date().toISOString()): GoalWeek {
+// The week's posting tasks, placed before the AI call so the prompt and the filter can plan around them
+export function weekPosting(plan: GoalPlan, index: number, app: Pick<AppData, 'pillar_suggestions' | 'pillars'>): { byDate: Map<string, GoalTask[]>; fit: GoalPostingFit[] } {
+  const g = plan.goal
+  return postingTasks({ weekIndex: index, dates: weekDates(plan, index), channels: goalChannels(g), minutesPerDay: g.minutes_per_day, budget: g.budget, topics: contentTopics(app) })
+}
+
+export function parseWeek(json: any, plan: GoalPlan, index: number, sources: GoalSource[], places: First100Place[], missing: MissingInput[],
+  opts: { now?: string; posting?: { byDate: Map<string, GoalTask[]>; fit: GoalPostingFit[] } } = {}): GoalWeek {
   if (!json || !Array.isArray(json.days)) throw new Error('the response had no days')
   const dates = weekDates(plan, index)
   const { days, dropped } = filterGroundedTasks(json.days, {
     weekIndex: index, dates, sources, places, budget: plan.goal.budget, minutesPerDay: plan.goal.minutes_per_day,
-    context: groundingContext(plan, sources),
+    context: groundingContext(plan, sources), scheduled: opts.posting?.byDate,
   })
   if (!days.some(d => d.tasks.length)) throw new Error(`no task survived the grounding check (${dropped.count} dropped)`)
   const { start_date, end_date } = weekBounds(plan, index)
-  return { index, start_date, end_date, generated_at: now, missing_inputs: missing, dropped, days }
+  return {
+    index, start_date, end_date, generated_at: opts.now ?? new Date().toISOString(), missing_inputs: missing, dropped, days,
+    ...(opts.posting?.fit.length ? { posting: opts.posting.fit } : {}),
+  }
 }
 
 // ── Plan updates (return new objects) ────────────────────────────────────────

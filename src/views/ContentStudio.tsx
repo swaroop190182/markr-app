@@ -10,7 +10,7 @@ import { toast } from '../components/Toast'
 import type { AppData, AgentPost, ContentContext, PostHistoryEntry, ScreenLabel, ScreenshotAnalysis, ScreenshotImage, ScreenshotVision } from '../types'
 import { SCREEN_LABELS } from '../types'
 import { realBottleneck, noBottleneck, NO_BOTTLENECK_TEXT } from '../lib/bottleneck'
-import { marketingChannelToId, type ChannelId } from '../lib/channels'
+import { marketingChannelToId, readStudioIntent, CHANNEL_LABEL, type ChannelId, type StudioIntent } from '../lib/channels'
 
 type SlotKey = 'morning' | 'midday' | 'evening'
 type SlotState = 'idle' | 'generating' | 'ready' | 'error'
@@ -639,10 +639,13 @@ export default function ContentStudio({ onUpgrade }: { onUpgrade?: () => void })
       ) ?? Object.keys(pillarSuggestions!)[0])
     : null
 
-  const [activeChannel, setActiveChannel] = useState<ChannelId>(() => getDefaultChannel(currentApp))
+  // Opened from a goal-plan posting task: that channel (and its content pillar) preselected
+  const intentPillar = (it: StudioIntent | null) => it?.pillar && pillarSuggestions?.[it.pillar] ? it.pillar : null
+  const [goalIntent, setGoalIntent] = useState<StudioIntent | null>(() => readStudioIntent(currentApp.id))
+  const [activeChannel, setActiveChannel] = useState<ChannelId>(() => goalIntent?.channel ?? getDefaultChannel(currentApp))
   const [channelResults, setChannelResults] = useState<Record<string, string>>({})
   const [channelLoading, setChannelLoading] = useState(false)
-  const [selectedPillar, setSelectedPillar] = useState<string | null>(defaultPillar)
+  const [selectedPillar, setSelectedPillar] = useState<string | null>(() => intentPillar(goalIntent) ?? defaultPillar)
   const [editingContext, setEditingContext] = useState(false)
   const [trendingTopics, setTrendingTopics] = useState<string[]>([])
   const [feedbackModal, setFeedbackModal] = useState(false)
@@ -664,8 +667,10 @@ export default function ContentStudio({ onUpgrade }: { onUpgrade?: () => void })
     setSlots({ morning: { state:'idle', post:null }, midday: { state:'idle', post:null }, evening: { state:'idle', post:null } })
     setActiveTab({ morning:'caption', midday:'caption', evening:'caption' })
     setEditingContext(false)
-    setSelectedPillar(defaultPillar)
-    setActiveChannel(getDefaultChannel(currentApp))
+    const intent = readStudioIntent(currentApp.id)
+    setGoalIntent(intent)
+    setSelectedPillar(intentPillar(intent) ?? defaultPillar)
+    setActiveChannel(intent?.channel ?? getDefaultChannel(currentApp))
     setChannelResults({})
     setChannelLoading(false)
   }, [currentApp.id])
@@ -992,7 +997,11 @@ You are an expert Instagram content strategist. Output ONLY valid JSON. Follow t
       ? `\n\nTRENDING NOW in ${currentApp.category}: ${trendingTopics.join(' | ')}\n(Reference if relevant — don't force it)`
       : ''
 
-    const prompt = getPlatformPrompt(label, stratCtx, postStyle) + screenshotNote + historyBlock + topFormatsNote + trendingNote
+    // Topic from the goal plan's posting task (a content pillar from Markr's data)
+    const goalTopicNote = goalIntent?.channel === activeChannel && goalIntent.pillar
+      ? `\n\nTOPIC for this post (from the founder's goal plan): content pillar "${goalIntent.pillar}"${goalIntent.idea ? ` — idea: ${goalIntent.idea}` : ''}.`
+      : ''
+    const prompt = getPlatformPrompt(label, stratCtx, postStyle) + screenshotNote + historyBlock + topFormatsNote + trendingNote + goalTopicNote
     setChannelLoading(true)
     try {
       const raw = await callClaude(
@@ -1102,6 +1111,17 @@ You are an expert Instagram content strategist. Output ONLY valid JSON. Follow t
           )}
         </div>
       </div>
+
+      {goalIntent && goalIntent.channel === activeChannel && (
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, padding: '10px 14px', background: 'rgba(124,111,247,.06)', border: '1px solid rgba(124,111,247,.25)', borderRadius: 'var(--r)', marginBottom: 14, fontSize: 12, color: 'var(--text2)', lineHeight: 1.6 }}>
+          <span style={{ fontSize: 15, flexShrink: 0 }}>🎯</span>
+          <div style={{ flex: 1 }}>
+            <strong>From your goal plan:</strong> today's {CHANNEL_LABEL[goalIntent.channel]} post — generate → review → post it yourself.
+            {goalIntent.pillar && <> Content pillar: <strong>{goalIntent.pillar}</strong>{goalIntent.idea ? <> — idea: “{goalIntent.idea}”</> : null}.</>}
+          </div>
+          <button onClick={() => setGoalIntent(null)} aria-label="Dismiss" style={{ background: 'none', border: 'none', color: 'var(--text3)', cursor: 'pointer', fontSize: 13 }}>✕</button>
+        </div>
+      )}
 
       {/* ── Marketing warning — show when landing score < 7 ── */}
       {landingScore !== null && landingScore < 7 && (

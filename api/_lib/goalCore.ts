@@ -22,6 +22,7 @@ export interface GoalSetup {
   duration_days: 7 | 14 | 21 | 30
   minutes_per_day: number
   budget: number                  // ₹/month, prefilled from the Budget Planner
+  channels?: string[]             // Content Studio channel ids the founder posts on (older plans: unset)
 }
 
 export interface Feasibility {
@@ -45,6 +46,8 @@ export interface GoalTask {
   status: GoalTaskStatus
   updated_at?: string
   tags?: GoalTaskTag[]            // from the source place's first-100 data
+  channel?: string                // posting task: the Content Studio channel it opens
+  topic?: { pillar: string; idea?: string }   // posting task: the content pillar to use (Markr's data)
 }
 
 export type GoalTaskTag = 'inactive' | 'paid_community'
@@ -81,7 +84,11 @@ export interface GoalWeek {
   missing_inputs: MissingInput[]
   dropped: { count: number; reasons: string[] }
   days: GoalDay[]
+  posting?: GoalPostingFit[]      // how regular posting was fitted to the time budget
 }
+
+// Posts planned per channel this week vs the usual range (fewer when the minutes don't allow it)
+export interface GoalPostingFit { channel: string; planned: number; usual_min: number; usual_max: number }
 
 export interface GoalCheckin { value: number | null; note: string | null; at: string }
 
