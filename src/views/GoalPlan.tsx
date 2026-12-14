@@ -2,9 +2,9 @@
 // Feasibility is deterministic arithmetic (api/_lib/goalCore.ts); tasks come from one AI call per
 // week, grounded in Markr's own data for this app (src/lib/goal.ts filterGroundedTasks).
 // Copy never promises an outcome: it's "a plan toward your goal".
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from '../lib/store'
-import { Card, CardHeader } from '../components/ui'
+import { Card, CardHeader, CopyButton } from '../components/ui'
 import { toast } from '../components/Toast'
 import { callClaude, extractJSON, getAiUsage, AiLimitError } from '../lib/claude'
 import {
@@ -12,12 +12,14 @@ import {
   addWeek, setTaskStatus, applyCheckin, finishPlan, maybeFinish, planStatus, behindMessage, todaysTasks, todayIn,
   nextWeekDue, nextWeekEarly, unplannedWeeks, weekCount, chartSeries, latestValue, readGtmBudget,
   stripSourceIds, tagsForTask, confirmedPlaces, TASK_TAG_TEXT,
-  goalChannels, defaultGoalChannels, contentTopics, weekPosting, addPostingToWeek, postingFitText, POSTING,
+  goalChannels, defaultGoalChannels, contentTopics, contentPillars, weekPosting, addPostingToWeek, postingFitText, POSTING,
+  topicLabel, taskDetail, findingLine, findingForTask, setTaskDraft, markPosted, setPaceInputs,
   MISSING_INFO, METRIC_LABELS, FEASIBILITY_TEXT, DURATIONS, GOAL_SYSTEM, GOAL_FEATURE, GOAL_WEEK_CALLS, GOAL_WEEK_MAX_CALLS,
   GOAL_WEEK_MAX_TOKENS, budgetLabel,
 } from '../lib/goal'
+import { generateChannelPost, fetchTrending, postHistoryEntry, appendPostHistory, CHANNEL_POST_CALLS } from '../lib/channelPost'
 import { CHANNEL_IDS, CHANNEL_LABEL, setStudioIntent, isChannelId, type ChannelId } from '../lib/channels'
-import type { AppData, Feasibility, GoalPlan, GoalPlanColumn, GoalTask, GoalTaskTag, GoalSetup, MissingInput, ViewType } from '../types'
+import type { AppData, Feasibility, GoalFinding, GoalPlan, GoalPlanColumn, GoalTask, GoalTaskTag, GoalSetup, MissingInput, ViewType } from '../types'
 
 // ── Small style helpers (same look as FirstHundred) ──────────────────────────
 const btn = (primary = true): React.CSSProperties => ({
@@ -191,30 +193,49 @@ function ChannelPicker({ value, onChange, minutes }: { value: ChannelId[]; onCha
 // ── Task row ─────────────────────────────────────────────────────────────────
 // Compact rows (week view, future days included) expand to the full description when clicked.
 // Titles and descriptions never show source ids — older saved plans are cleaned at display time.
-function TaskRow({ t, tags, onStatus, onSource, compact = false }: { t: GoalTask; tags: GoalTaskTag[]; onStatus?: (s: GoalTask['status']) => void; onSource: () => void; compact?: boolean }) {
+// Posting tasks generate their post inline (one AI call each); fix tasks quote the analysis finding.
+interface PostActions { generate: () => Promise<void>; saveDraft: (text: string) => void; posted?: () => void }
+
+function TaskRow({ t, tags, finding, post, onStatus, onSource, compact = false }: {
+  t: GoalTask; tags: GoalTaskTag[]; finding?: GoalFinding | null; post?: PostActions
+  onStatus?: (s: GoalTask['status']) => void; onSource: () => void; compact?: boolean
+}) {
   const done = t.status === 'done', skipped = t.status === 'skipped'
   const [open, setOpen] = useState(!compact)
-  const title = stripSourceIds(t.title), detail = stripSourceIds(t.detail)
+  const title = stripSourceIds(t.title), detail = taskDetail(t)
+  const posting = isChannelId(t.channel)
   const titleStyle: React.CSSProperties = { fontSize: 13, fontWeight: 700, color: 'var(--text)', textDecoration: done ? 'line-through' : 'none' }
   return (
     <div style={{ border: '1px solid var(--border)', borderRadius: 8, padding: compact ? '8px 10px' : '10px 12px', opacity: skipped ? 0.6 : 1 }}>
       <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
         <span aria-hidden style={{ fontSize: 14 }}>{done ? '✅' : skipped ? '⏭️' : TYPE_ICON[t.type]}</span>
         <div style={{ flex: 1, minWidth: 0 }}>
-          {compact && detail
+          {compact && (detail || posting || finding)
             ? <button onClick={() => setOpen(o => !o)} aria-expanded={open}
                 style={{ ...titleStyle, background: 'none', border: 'none', padding: 0, cursor: 'pointer', textAlign: 'left', fontFamily: 'inherit' }}>
                 {title} <span aria-hidden style={{ fontSize: 10, color: 'var(--text3)', fontWeight: 400 }}>{open ? '▴' : '▾'}</span>
               </button>
             : <div style={titleStyle}>{title}</div>}
           {open && detail && <div style={{ fontSize: 12, color: 'var(--text2)', marginTop: 3, lineHeight: 1.55 }}>{detail}</div>}
+          {open && finding && (
+            <div style={{ fontSize: 12, color: 'var(--text2)', marginTop: 6, lineHeight: 1.55, borderLeft: '2px solid var(--accent)', paddingLeft: 8 }}>
+              {finding.source}{finding.analyzed_at ? ` (${fmtDate(finding.analyzed_at)})` : ''} found: “{finding.text}”
+              {finding.stale && (
+                <div style={{ color: 'var(--amber)', fontWeight: 700, marginTop: 3 }}>
+                  ⚠️ Re-run your landing page audit first — this finding is from before your plan started.{' '}
+                  <button style={{ ...small(false), marginLeft: 4 }} onClick={onSource}>Open audit →</button>
+                </div>
+              )}
+            </div>
+          )}
+          {open && posting && post && <PostDraft t={t} post={post} done={done} />}
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 5, flexWrap: 'wrap' }}>
             <span style={chip}>{t.type}</span>
             {tags.map(g => <span key={g} style={{ ...chip, textTransform: 'none', color: 'var(--amber)', background: 'rgba(212,138,10,.08)' }}>{TASK_TAG_TEXT[g]}</span>)}
-            {t.topic && <span style={{ ...chip, textTransform: 'none' }}>Pillar: {t.topic.pillar}</span>}
+            {posting && <span style={{ ...chip, textTransform: 'none' }}>{topicLabel(t.topic)}</span>}
             <span style={{ fontSize: 11, color: 'var(--text3)' }}>~{t.minutes} min</span>
-            <button onClick={onSource} style={{ fontSize: 11, color: 'var(--accent2)', background: 'none', border: 'none', padding: 0, cursor: 'pointer', fontWeight: isChannelId(t.channel) ? 700 : 400 }}>
-              {isChannelId(t.channel) ? `Open Content Studio · ${CHANNEL_LABEL[t.channel]} →` : `From: ${t.source.label} →`}
+            <button onClick={onSource} style={{ fontSize: 11, color: 'var(--accent2)', background: 'none', border: 'none', padding: 0, cursor: 'pointer' }}>
+              {posting ? `Open in Content Studio (${CHANNEL_LABEL[t.channel as ChannelId]}) →` : `From: ${t.source.label} →`}
             </button>
           </div>
         </div>
@@ -223,6 +244,48 @@ function TaskRow({ t, tags, onStatus, onSource, compact = false }: { t: GoalTask
             <button style={small(!done)} onClick={() => onStatus(done ? 'todo' : 'done')}>{done ? 'Undo' : 'Done'}</button>
             {!done && <button style={small(false)} onClick={() => onStatus(skipped ? 'todo' : 'skipped')}>{skipped ? 'Undo' : 'Skip'}</button>}
           </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+// Inline post for a posting task: Generate (1 AI call) → Copy / Edit / Regenerate → Mark as posted
+function PostDraft({ t, post, done }: { t: GoalTask; post: PostActions; done: boolean }) {
+  const [busy, setBusy] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [text, setText] = useState(t.draft?.text ?? '')
+  useEffect(() => { if (!editing) setText(t.draft?.text ?? '') }, [t.draft?.text, editing])
+  const cost = `${CHANNEL_POST_CALLS} AI call`
+  const run = async () => { setBusy(true); try { await post.generate() } finally { setBusy(false) } }
+  const label = CHANNEL_LABEL[t.channel as ChannelId]
+  if (!t.draft) {
+    return (
+      <div style={{ marginTop: 8 }}>
+        <button style={small()} disabled={busy} onClick={run}>{busy ? `Writing your ${label} post…` : `Generate ${label} post · ${cost}`}</button>
+      </div>
+    )
+  }
+  return (
+    <div style={{ marginTop: 8, padding: '8px 10px', borderRadius: 8, background: 'var(--surface2, rgba(124,111,247,.04))', border: '1px solid var(--border)' }}>
+      {editing
+        ? <textarea value={text} onChange={e => setText(e.target.value)} rows={Math.min(16, Math.max(5, text.split('\n').length + 1))} aria-label={`Edit your ${label} post`}
+            style={{ ...input, fontFamily: 'inherit', lineHeight: 1.55, resize: 'vertical' }} />
+        : <div style={{ fontSize: 12, color: 'var(--text)', lineHeight: 1.6, whiteSpace: 'pre-wrap' }}>{t.draft.text}</div>}
+      <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+        {editing ? (
+          <>
+            <button style={small()} disabled={!text.trim()} onClick={() => { post.saveDraft(text.trim()); setEditing(false) }}>Save</button>
+            <button style={small(false)} onClick={() => { setText(t.draft?.text ?? ''); setEditing(false) }}>Cancel</button>
+          </>
+        ) : (
+          <>
+            <CopyButton text={t.draft.text} />
+            <button style={small(false)} disabled={busy} onClick={() => setEditing(true)}>Edit</button>
+            <button style={small(false)} disabled={busy} onClick={run}>{busy ? 'Regenerating…' : `Regenerate · ${cost}`}</button>
+            {post.posted && !done && <button style={small()} disabled={busy} onClick={post.posted}>Mark as posted</button>}
+            {done && t.posted_at && <span style={{ fontSize: 11, color: 'var(--green)' }}>Posted {fmtDate(t.posted_at.slice(0, 10))}</span>}
+          </>
         )}
       </div>
     </div>
@@ -254,7 +317,7 @@ export default function GoalPlanView({ onUpgrade, onEditApp }: { onUpgrade?: () 
 
   // One week: 1 AI call, plus 1 repair call only if the JSON came back cut off / invalid
   async function generateWeek(base: GoalPlan, index: number): Promise<GoalPlan | null> {
-    const { sources, missing, places } = buildGoalSources(app, base.goal.budget, goalChannels(base.goal))
+    const { sources, missing, places } = buildGoalSources(app, base.goal.budget, goalChannels(base.goal), base.start_date)
     if (!hasGroundingSources(sources)) { setError('Markr has nothing yet to build tasks from — run one of the missing inputs first.'); return null }
     const posting = weekPosting(base, index, app)   // regular posting: placed in code, no AI call per post
     const prompt = weekPrompt({ app, plan: base, index, sources, missing, scheduled: posting.byDate })
@@ -311,7 +374,7 @@ export default function GoalPlanView({ onUpgrade, onEditApp }: { onUpgrade?: () 
         </div>
       )}
       {active
-        ? <ActivePlan app={app} col={col} plan={active} today={today} busy={busy} save={save} planWeek={planWeek} goMissing={goMissing} setView={setView} />
+        ? <ActivePlan app={app} col={col} plan={active} today={today} busy={busy} save={save} planWeek={planWeek} goMissing={goMissing} setView={setView} onEditApp={onEditApp} />
         : <SetupForm app={app} busy={busy} goMissing={goMissing} onCreate={async setup => {
             setBusy(true); setError(null)
             const tz = localTz()
@@ -347,8 +410,8 @@ function SetupForm({ app, busy, goMissing, onCreate }: {
   const t = numOrNull(target), c = numOrNull(current) ?? 0
   const metricLabel = metric === 'custom' ? custom.trim() : METRIC_LABELS[metric]
   const valid = t !== null && t > c && !!metricLabel
-  const f = useMemo(() => valid ? feasibility({ target: t!, start_value: c, duration_days: duration, gained_last_7: numOrNull(gained), weekly_visitors: numOrNull(visitors) }) : null,
-    [valid, t, c, duration, gained, visitors])
+  const f = useMemo(() => valid ? feasibility({ target: t!, start_value: c, duration_days: duration, gained_last_7: numOrNull(gained), weekly_visitors: numOrNull(visitors), metric_label: metricLabel }) : null,
+    [valid, t, c, duration, gained, visitors, metricLabel])
   const { sources, missing, excluded } = useMemo(() => buildGoalSources(app, budget, channels), [app, budget, channels])
   const blocking = !hasGroundingSources(sources)
 
@@ -411,11 +474,12 @@ function SetupForm({ app, busy, goMissing, onCreate }: {
 }
 
 // ── Active plan ──────────────────────────────────────────────────────────────
-function ActivePlan({ app, col, plan, today, busy, save, planWeek, goMissing, setView }: {
+function ActivePlan({ app, col, plan, today, busy, save, planWeek, goMissing, setView, onEditApp }: {
   app: AppData; col: GoalPlanColumn; plan: GoalPlan; today: string; busy: boolean
   save: (c: GoalPlanColumn) => Promise<boolean>; planWeek: (i: number) => void
-  goMissing: (m: MissingInput) => void; setView: (v: ViewType) => void
+  goMissing: (m: MissingInput) => void; setView: (v: ViewType) => void; onEditApp?: (id: number) => void
 }) {
+  const { updateApp } = useStore()
   const g = plan.goal
   const st = planStatus(plan, today)
   const behind = behindMessage(plan, today)
@@ -436,13 +500,50 @@ function ActivePlan({ app, col, plan, today, busy, save, planWeek, goMissing, se
     const next = { ...col, active: p }
     return save(maybeFinish(next, today) ?? next)
   }
+  // Latest values for async work (a generation can take a while; ticks made meanwhile must survive)
+  const latest = useRef({ app, col, plan })
+  latest.current = { app, col, plan }
+
+  // ── Inline posts: Content Studio's own generation (src/lib/channelPost.ts), 1 AI call each ──
+  const trending = useRef<Promise<string[]> | null>(null)
+  const generatePost = async (t: GoalTask) => {
+    const ch = t.channel as ChannelId
+    const started = performance.now()
+    try {
+      trending.current ??= fetchTrending(app.category)
+      const raw = (await generateChannelPost(app, ch, {
+        style: app.post_style || 'conversational', trendingTopics: await trending.current, topic: t.topic ?? null,
+      })).trim()
+      if (!raw) throw new Error('the response was empty')
+      const cur = latest.current
+      const next = setTaskDraft(cur.plan, t.id, raw, false)
+      // Same post history Content Studio uses
+      const ok = await updateApp(cur.app.id, { goal_plan: { ...cur.col, active: next }, post_history: appendPostHistory(cur.app.post_history, postHistoryEntry(ch, raw)) })
+      console.log(`[goal] post channel=${ch} task=${t.id} ms=${Math.round(performance.now() - started)} saved=${ok}`)
+      if (ok) toast(`${CHANNEL_LABEL[ch]} post ready — review it, then post it yourself`)
+    } catch (e: any) {
+      console.warn(`[goal] post channel=${ch} failed ms=${Math.round(performance.now() - started)}:`, e)
+      toast(e instanceof AiLimitError ? e.message : `Couldn't generate the post: ${e?.message ?? 'unknown error'}`)
+    }
+  }
+  const postActions = (t: GoalTask, canTick: boolean): PostActions | undefined => isChannelId(t.channel) ? {
+    generate: () => generatePost(t),
+    saveDraft: text => { update(setTaskDraft(latest.current.plan, t.id, text, true)) },
+    posted: canTick ? () => { update(markPosted(latest.current.plan, t.id)).then(ok => ok && toast('Marked as posted')) } : undefined,
+  } : undefined
+  const findingOf = (t: GoalTask) => t.type === 'fix' ? findingForTask(t, app, plan.start_date) : null
+
+  // Pace inputs (setup's "gained in the last 7 days" / "weekly visitors"), editable without restarting
+  const [editingPace, setEditingPace] = useState(false)
+  const [gainedIn, setGainedIn] = useState(g.gained_last_7 != null ? String(g.gained_last_7) : '')
+  const [visitorsIn, setVisitorsIn] = useState(g.weekly_visitors != null ? String(g.weekly_visitors) : '')
   const currentWeek = plan.weeks.find(w => today >= w.start_date && today <= w.end_date)
   const shownWeek = openWeek ?? currentWeek?.index ?? plan.weeks[plan.weeks.length - 1]?.index
 
   // Posting tasks (and content tasks for a channel) open Content Studio with that channel preselected
   const openTask = (t: GoalTask) => {
     const ch = isChannelId(t.channel) ? t.channel : t.source.id.startsWith('channel:') ? t.source.id.slice(8) : null
-    if (isChannelId(ch)) setStudioIntent({ appId: app.id, channel: ch, ...(t.topic ? { pillar: t.topic.pillar, ...(t.topic.idea ? { idea: t.topic.idea } : {}) } : {}) })
+    if (isChannelId(ch)) setStudioIntent({ appId: app.id, channel: ch, ...(t.topic?.pillar ? { pillar: t.topic.pillar } : {}), ...(t.topic?.idea ? { idea: t.topic.idea } : {}), ...(t.topic?.text ? { text: t.topic.text } : {}) })
     setView(t.source.view as ViewType)
   }
 
@@ -472,6 +573,22 @@ function ActivePlan({ app, col, plan, today, busy, save, planWeek, goMissing, se
         {plan.feasibility_measured?.changed
           ? <FeasibilityBox f={plan.feasibility_measured} title={`From your check-ins (was ${FEASIBILITY_TEXT[plan.feasibility.label]})`} />
           : <FeasibilityBox f={plan.feasibility_measured ?? plan.feasibility} title={plan.feasibility_measured ? 'From your check-ins' : 'Feasibility'} />}
+        {editingPace ? (
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end', marginTop: 10 }}>
+            <div><span style={label}>Gained in the 7 days before the plan</span><input style={{ ...input, width: 170 }} inputMode="numeric" value={gainedIn} onChange={e => setGainedIn(e.target.value)} placeholder="optional" /></div>
+            <div><span style={label}>Approx. weekly visitors</span><input style={{ ...input, width: 170 }} inputMode="numeric" value={visitorsIn} onChange={e => setVisitorsIn(e.target.value)} placeholder="optional" /></div>
+            <button style={small()} onClick={async () => {
+              if (await update(setPaceInputs(plan, numOrNull(gainedIn), numOrNull(visitorsIn)))) { setEditingPace(false); toast('Feasibility updated') }
+            }}>Save</button>
+            <button style={small(false)} onClick={() => setEditingPace(false)}>Cancel</button>
+          </div>
+        ) : (
+          <div style={{ marginTop: 8 }}>
+            <button style={small(false)} onClick={() => { setGainedIn(g.gained_last_7 != null ? String(g.gained_last_7) : ''); setVisitorsIn(g.weekly_visitors != null ? String(g.weekly_visitors) : ''); setEditingPace(true) }}>
+              {plan.feasibility.label === 'unknown' ? 'Add your pace' : 'Edit pace inputs'}
+            </button>
+          </div>
+        )}
         {behind && (
           <div style={{ marginTop: 10, fontSize: 12, lineHeight: 1.6, padding: '10px 12px', borderRadius: 8, background: 'rgba(212,138,10,.08)', border: '1px solid rgba(212,138,10,.3)' }}>
             <strong>Behind the straight-line path.</strong> {behind.text}<br />{behind.suggestion}
@@ -486,7 +603,7 @@ function ActivePlan({ app, col, plan, today, busy, save, planWeek, goMissing, se
         <CardHeader title={`Today · ${fmtDate(today)}`} />
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           {tasks.length
-            ? tasks.map(t => <TaskRow key={t.id} t={t} tags={tagsForTask(t, places)} onSource={() => openTask(t)} onStatus={s => update(setTaskStatus(plan, t.id, s))} />)
+            ? tasks.map(t => <TaskRow key={t.id} t={t} tags={tagsForTask(t, places)} finding={findingOf(t)} post={postActions(t, true)} onSource={() => openTask(t)} onStatus={s => update(setTaskStatus(plan, t.id, s))} />)
             : <div style={{ fontSize: 12, color: 'var(--text3)' }}>{currentWeek ? 'Nothing planned for today — a catch-up day.' : 'This week isn\'t planned yet — plan it below.'}</div>}
         </div>
         <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
@@ -523,6 +640,12 @@ function ActivePlan({ app, col, plan, today, busy, save, planWeek, goMissing, se
             {chosen.length
               ? <>Posting on {chosen.map(c => CHANNEL_LABEL[c]).join(', ')} — scheduled into each week you plan.</>
               : g.channels ? 'No posting channels chosen.' : 'This plan was made before posting channels existed — choose them to get regular posting tasks.'}
+            {contentPillars(app).length === 0 && (
+              <div style={hint}>
+                {app.name} has no content pillars yet, so posting topics come from {contentTopics(app).length ? 'your founder brief or app description' : 'your choice'}.{' '}
+                {onEditApp && <button style={{ ...small(false), marginLeft: 4 }} onClick={() => onEditApp(app.id)}>Generate content pillars (Edit app) →</button>}
+              </div>
+            )}
             {canAddPosting && chosen.length > 0 && (
               <div style={{ marginTop: 8 }}><button style={small()} onClick={() => addPosting(plan)}>Add posting to the rest of this week · no AI call</button></div>
             )}
@@ -559,7 +682,7 @@ function ActivePlan({ app, col, plan, today, busy, save, planWeek, goMissing, se
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   {d.tasks.length
-                    ? d.tasks.map(t => <TaskRow key={t.id} t={t} tags={tagsForTask(t, places)} compact onSource={() => openTask(t)} onStatus={d.date <= today ? s => update(setTaskStatus(plan, t.id, s)) : undefined} />)
+                    ? d.tasks.map(t => <TaskRow key={t.id} t={t} tags={tagsForTask(t, places)} finding={findingOf(t)} post={postActions(t, d.date <= today)} compact onSource={() => openTask(t)} onStatus={d.date <= today ? s => update(setTaskStatus(plan, t.id, s)) : undefined} />)
                     : <div style={{ fontSize: 11, color: 'var(--text3)' }}>Catch-up day</div>}
                 </div>
               </div>

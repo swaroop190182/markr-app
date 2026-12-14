@@ -3,7 +3,7 @@
 import { useStore } from '../lib/store'
 import { Card, CardHeader } from './ui'
 import { readGoalColumn, todayIn, todaysTasks, planStatus, nextWeekDue, setTaskStatus, maybeFinish, stripSourceIds, tagsForTask, confirmedPlaces, TASK_TAG_TEXT } from '../lib/goal'
-import { setStudioIntent, isChannelId } from '../lib/channels'
+import { setStudioIntent, isChannelId, type ChannelId } from '../lib/channels'
 import type { GoalTask } from '../types'
 
 const TYPE_ICON: Record<GoalTask['type'], string> = { fix: '🔧', post: '📣', outreach: '✉️', content: '✍️', measure: '📊' }
@@ -53,7 +53,7 @@ export default function GoalTodayCard() {
                 </span>
                 {isChannelId(t.channel) && !done && (
                   <button style={{ ...link, fontSize: 11 }} onClick={() => {
-                    setStudioIntent({ appId: app.id, channel: t.channel as any, ...(t.topic ? { pillar: t.topic.pillar, ...(t.topic.idea ? { idea: t.topic.idea } : {}) } : {}) })
+                    setStudioIntent({ appId: app.id, channel: t.channel as ChannelId, ...(t.topic?.pillar ? { pillar: t.topic.pillar } : {}), ...(t.topic?.idea ? { idea: t.topic.idea } : {}), ...(t.topic?.text ? { text: t.topic.text } : {}) })
                     setView('studio')
                   }}>Open Content Studio →</button>
                 )}

@@ -7,7 +7,8 @@ import {
   todayIn, planStatus, applyCheckin, addWeek, finishPlan, behindMessage, todaysTasks, goalEmailSection,
   filterGroundedTasks, unconfirmedCommunities, unsourcedClaims, buildGoalSources, hasGroundingSources, parseWeek, weekDates,
   replaceSourceIds, stripSourceIds, placeTags, tagsForTask,
-  fitPosting, postingTasks, weekPosting, addPostingToWeek, defaultGoalChannels, contentTopics, weekPrompt, postingFitText, POSTING,
+  fitPosting, postingTasks, setPaceInputs, FEASIBILITY_TEXT, contentPillars, topicLabel, taskDetail, cleanPillar, landingFindings, findingForTask,
+  setTaskDraft, markPosted, findingLine, weekPosting, addPostingToWeek, defaultGoalChannels, contentTopics, weekPrompt, postingFitText, POSTING,
   type GoalSource,
 } from '../src/lib/goal.ts'
 import { setStudioIntent, readStudioIntent } from '../src/lib/channels.ts'
@@ -44,12 +45,24 @@ test('feasibility: visitors only when the recent gain is blank or 0', () => {
   assert.equal(f(49, 0, 7, null, 350).label, 'unlikely')   // 14%
 })
 
-test('feasibility: both blank → Unknown, with a check-back message, no guess', () => {
-  const r = f(100, 0, 21, null, null)
+test('feasibility: both blank → not judged; says what is needed and how to judge it, once', () => {
+  const r = feasibility({ target: 100, start_value: 0, duration_days: 21, gained_last_7: null, weekly_visitors: null, metric_label: 'subscribers' })
   assert.equal(r.label, 'unknown')
   assert.equal(r.basis, 'none')
   assert.equal(r.suggested_target, null)
-  assert.match(r.text, /^Needs ~4\.8\/day · Unknown — check back after a few days of check-ins$/)
+  assert.equal(r.text, "Needs about 4.8 subscribers a day. Add how many you gained last week, or your weekly visitors, to see if that's realistic — otherwise Markr will judge it after 7 days of check-ins.")
+  assert.equal(FEASIBILITY_TEXT.unknown, 'Not judged yet')
+  assert.doesNotMatch(r.text, /Unknown|check back/)
+})
+
+test('feasibility: pace inputs added from the plan page re-label the plan without restarting it', () => {
+  const p = plan21({ gained_last_7: null })
+  assert.equal(p.feasibility.label, 'unknown')
+  const q = setPaceInputs(p, 35, null)                     // 5/day vs 4.8/day needed
+  assert.equal(q.feasibility.label, 'realistic')
+  assert.equal(q.goal.gained_last_7, 35)
+  assert.deepEqual([q.id, q.start_date, q.weeks, q.checkins], [p.id, p.start_date, p.weeks, p.checkins])
+  assert.equal(setPaceInputs(q, null, null).feasibility.label, 'unknown')
 })
 
 test('feasibility: shows the numbers behind the label', () => {
@@ -394,11 +407,13 @@ test('posting tasks: open Content Studio on the channel and name the content pil
   assert.equal(ts[0].title, "Generate today's LinkedIn post → review → post")
   assert.deepEqual(ts[0].source, { id: 'channel:linkedin', label: 'Content Studio: LinkedIn', view: 'studio' })
   assert.equal(ts[0].channel, 'linkedin')
-  assert.match(ts[0].detail, /^Content pillar: Build in public — idea: "Share this week's numbers you already have"\. Open Content Studio \(LinkedIn is preselected\)/)
+  assert.match(ts[0].detail, /^Content pillar: Build in public — idea: "Share this week's numbers you already have"\. Generate it here \(or in Content Studio\)/)
   assert.match(ts[0].detail, /Organic only — no ads or boosting\.$/)
   assert.equal(ts[1].topic?.pillar, 'Tips')                                 // pillars rotate
   const none = postingTasks({ weekIndex: 0, dates: DATES7.slice(0, 1), channels: ['twitter'], minutesPerDay: 60, budget: 5000, topics: [] })
-  assert.match([...none.byDate.values()].flat()[0].detail, /no content pillars for this app yet/)
+  const free = [...none.byDate.values()].flat()[0]
+  assert.match(free.detail, /^Topic: your choice\. /)
+  assert.equal(topicLabel(free.topic), 'Topic: your choice')
 })
 
 test('week generation: posting is placed first; the AI plans around it and its own posts for those channels are dropped', () => {
@@ -443,4 +458,84 @@ test('Content Studio hand-off: channel for this app only, and it expires', () =>
   assert.equal(readStudioIntent(8, 2000), null)
   assert.equal(readStudioIntent(7, 1000 + 16_000), null)
   delete (globalThis as any).sessionStorage
+})
+
+// ── Topics never show markdown placeholders ──────────────────────────────────
+test('pillars: markdown is cleaned, "**" is never a pillar; with none, topics come from the brief or description', () => {
+  assert.equal(cleanPillar('**Build in public**'), 'Build in public')
+  assert.deepEqual(contentPillars({ pillar_suggestions: { '**': ['x'], '**Tips**': ['**Show a real screen**'] }, pillars: [] } as any), [{ pillar: 'Tips', ideas: ['Show a real screen'] }])
+  assert.deepEqual(contentPillars({ pillar_suggestions: null, pillars: ['**', ' ', '__'] } as any), [])
+  const brief = contentTopics({ name: 'Emrise', desc: 'Language drills for busy adults', founder_brief: { intended_audience: 'working professionals learning Spanish' }, pillar_suggestions: null, pillars: ['**'] } as any)
+  assert.deepEqual(brief.map(t => [t.text, t.from]), [
+    ['who Emrise is for — "working professionals learning Spanish"', 'brief'],
+    ['what Emrise does — "Language drills for busy adults"', 'description'],
+  ])
+  assert.deepEqual(contentTopics({ name: 'Emrise', pillar_suggestions: null, pillars: ['**'] } as any), [])
+  // posting tasks: topic text from the brief, never "Pillar: **"
+  const { byDate } = postingTasks({ weekIndex: 0, dates: DATES7.slice(0, 1), channels: ['linkedin'], minutesPerDay: 60, budget: 0, topics: brief })
+  const t = [...byDate.values()].flat()[0]
+  assert.equal(topicLabel(t.topic), 'Topic: who Emrise is for — "working professionals learning Spanish"')
+  assert.match(t.detail, /^Topic: who Emrise is for/)
+  // labels for old/odd saved topics
+  assert.equal(topicLabel({ pillar: '**' }), 'Topic: your choice')
+  assert.equal(topicLabel(undefined), 'Topic: your choice')
+  assert.equal(topicLabel({ pillar: '**Tips**' }), 'Pillar: Tips')
+  // an older saved task's "Content pillar: **." is shown as "Topic: your choice."
+  assert.equal(taskDetail({ detail: 'Content pillar: **. Open Content Studio (LinkedIn is preselected), generate it.' }), 'Topic: your choice. Open Content Studio (LinkedIn is preselected), generate it.')
+  assert.equal(taskDetail({ detail: 'Content pillar: Tips — idea: "x". Generate it.' }), 'Content pillar: Tips — idea: "x". Generate it.')
+})
+
+// ── Inline posts ─────────────────────────────────────────────────────────────
+test('inline post: draft saved on the task, edits kept, "Mark as posted" ticks it done', () => {
+  const p0 = { ...plan21({ channels: ['linkedin'] }), weeks: [] as any[] }
+  const posting = weekPosting(p0, 0, { pillar_suggestions: { Tips: [] }, pillars: [] } as any)
+  const p = addWeek(p0, { index: 0, start_date: DATES7[0], end_date: DATES7[6], generated_at: 'x', missing_inputs: [], dropped: { count: 0, reasons: [] },
+    days: DATES7.map(d => ({ date: d, tasks: posting.byDate.get(d) ?? [] })) })
+  const id = p.weeks[0].days.flatMap(d => d.tasks)[0].id
+  const find = (q: typeof p) => q.weeks[0].days.flatMap(d => d.tasks).find(t => t.id === id)!
+  const a = setTaskDraft(p, id, 'Hook\n\nBody', false, '2026-12-01T09:00:00Z')
+  assert.deepEqual(find(a).draft, { text: 'Hook\n\nBody', generated_at: '2026-12-01T09:00:00Z' })
+  const b = setTaskDraft(a, id, 'My words', true, '2026-12-01T09:05:00Z')
+  assert.deepEqual(find(b).draft, { text: 'My words', generated_at: '2026-12-01T09:00:00Z', edited_at: '2026-12-01T09:05:00Z' })
+  const c = markPosted(b, id, '2026-12-01T10:00:00Z')
+  assert.equal(find(c).status, 'done')
+  assert.equal(find(c).posted_at, '2026-12-01T10:00:00Z')
+  assert.equal(find(p).draft, undefined)                                    // inputs untouched
+})
+
+// ── Fix tasks quote the current saved analysis ───────────────────────────────
+const landingApp = (o: any = {}) => app({
+  url_analysis: { overall: 5, headline: 'h', category: 'c', pagesRead: [], growth_teaser: '', analyzed_at: '2026-12-03T10:00:00Z',
+    dimensions: [{ label: 'Clarity', score: 4, issue: 'The hero says "Learn smarter" but never says it is for Spanish learners.' }, { label: 'Trust', score: 8, issue: 'ok' }],
+    bottleneck: { label: 'Clarity', issue: 'The hero says "Learn smarter" but never says it is for Spanish learners.' } },
+  ai_recommendations: { headline_rewrites: [], cta_rewrite: '', biggest_lever_explanation: '', priority_fixes: [{ fix: 'Name Spanish learners in the hero', how: 'Rewrite the H1' }] },
+  ai_recommendations_at: '2026-12-03T10:05:00Z', ...o,
+})
+
+test('fix tasks: the bottleneck source quotes the saved finding verbatim, and the task carries it', () => {
+  const { sources: s } = buildGoalSources(landingApp(), 0, [], '2026-12-03')
+  const bn = s.find(x => x.id === 'bottleneck')!
+  assert.match(bn.text, /The audit's finding, verbatim: "The hero says "Learn smarter" but never says it is for Spanish learners\."/)
+  assert.equal(bn.finding?.stale, false)                                     // audit on the start day: current
+  assert.doesNotMatch(bn.text, /BEFORE THIS PLAN STARTED/)
+  const r = filterGroundedTasks([{ date: D1, tasks: [T('Say who Emrise is for in the hero', 'bottleneck', 'fix', 20, 'Add "for Spanish learners" to the H1.')] }],
+    { weekIndex: 0, dates: [D1], sources: s, places: [], budget: 0, minutesPerDay: 60, context: s.map(x => x.text).join('\n') })
+  const t = r.days[0].tasks[0]
+  assert.equal(t.finding?.text, 'The hero says "Learn smarter" but never says it is for Spanish learners.')
+  assert.equal(findingLine(t.finding!), 'Your landing page audit (Clarity) (2026-12-03) found: “The hero says "Learn smarter" but never says it is for Spanish learners.”')
+  assert.match(weekPrompt({ app: { name: 'Emrise', category: 'c' }, plan: plan21(), index: 0, sources: s, missing: [] }), /must act on that source's own finding/)
+})
+
+test('fix tasks: an analysis older than the plan start says "re-run your landing page audit first"', () => {
+  const s = buildGoalSources(landingApp(), 0, [], '2026-12-05').sources
+  const bn = s.find(x => x.id === 'bottleneck')!
+  assert.equal(bn.finding?.stale, true)
+  assert.match(bn.text, /AUDIT FROM 2026-12-03, BEFORE THIS PLAN STARTED/)
+  assert.equal(s.find(x => x.id === 'fix:1')!.finding?.stale, true)
+  assert.match(findingLine(bn.finding!), /re-run your landing page audit first/)
+  // older saved fix tasks get their finding from the current saved analysis
+  const old = { source: { id: 'fix:1', label: '', view: 'overview' } }
+  assert.equal(findingForTask(old, landingApp(), '2026-12-01')?.text, 'Name Spanish learners in the hero')
+  assert.equal(findingForTask({ source: { id: 'place:1', label: '', view: '' } }, landingApp(), '2026-12-01'), null)
+  assert.equal(landingFindings(app(), '2026-12-01').length, 0)               // no analysis → nothing to quote
 })

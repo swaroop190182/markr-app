@@ -28,7 +28,8 @@ export function marketingChannelToId(name: string): ChannelId | null {
 // ── Opening Content Studio on a channel (from a goal-plan posting task) ──────
 // A short-lived hand-off in sessionStorage: Content Studio reads it when it opens. It isn't removed
 // on read (React StrictMode mounts twice); it simply expires.
-export interface StudioIntent { appId: number; channel: ChannelId; pillar?: string; idea?: string; at: number }
+// pillar (+ idea) = a content pillar; text = a topic from the founder brief / app description
+export interface StudioIntent { appId: number; channel: ChannelId; pillar?: string; idea?: string; text?: string; at: number }
 const INTENT_KEY = 'markr_studio_intent'
 const INTENT_TTL_MS = 15_000
 
@@ -40,6 +41,6 @@ export function readStudioIntent(appId: number, now = Date.now()): StudioIntent 
   try {
     const o = JSON.parse(sessionStorage.getItem(INTENT_KEY) ?? 'null')
     if (!o || o.appId !== appId || !isChannelId(o.channel) || typeof o.at !== 'number' || now - o.at > INTENT_TTL_MS) return null
-    return { appId, channel: o.channel, at: o.at, ...(typeof o.pillar === 'string' ? { pillar: o.pillar } : {}), ...(typeof o.idea === 'string' ? { idea: o.idea } : {}) }
+    return { appId, channel: o.channel, at: o.at, ...(typeof o.pillar === 'string' ? { pillar: o.pillar } : {}), ...(typeof o.idea === 'string' ? { idea: o.idea } : {}), ...(typeof o.text === 'string' ? { text: o.text } : {}) }
   } catch { return null }
 }

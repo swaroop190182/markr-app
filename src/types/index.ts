@@ -176,7 +176,7 @@ export interface AppData {
 // without importing from src/ (same pattern as api/_lib/bottleneck.ts)
 export type {
   GoalPlanColumn, GoalPlan, GoalSetup, GoalMetric, Feasibility, FeasibilityLabel,
-  GoalWeek, GoalDay, GoalTask, GoalTaskType, GoalTaskStatus, GoalTaskTag, GoalPostingFit,GoalCheckin, MissingInput,
+  GoalWeek, GoalDay, GoalTask, GoalTaskType, GoalTaskStatus, GoalTaskTag, GoalPostingFit, GoalFinding, GoalTopic, GoalCheckin, MissingInput,
 } from '../../api/_lib/goalCore.ts'
 import type { GoalPlanColumn } from '../../api/_lib/goalCore.ts'
 

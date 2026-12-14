@@ -47,7 +47,37 @@ export interface GoalTask {
   updated_at?: string
   tags?: GoalTaskTag[]            // from the source place's first-100 data
   channel?: string                // posting task: the Content Studio channel it opens
-  topic?: { pillar: string; idea?: string }   // posting task: the content pillar to use (Markr's data)
+  topic?: GoalTopic               // posting task: what to write about (Markr's data)
+  draft?: { text: string; generated_at: string; edited_at?: string }   // posting task: generated inline
+  posted_at?: string              // posting task: "Mark as posted"
+  finding?: GoalFinding           // fix task: the saved analysis finding it addresses, quoted
+}
+
+// A content pillar (+ saved idea), or — with no pillars — a topic quoted from the founder brief / app description
+export interface GoalTopic { pillar?: string; idea?: string; text?: string; from?: 'brief' | 'description' }
+
+// The finding a fix task comes from, quoted from the saved analysis. stale = the analysis predates the plan.
+export interface GoalFinding { text: string; source: string; analyzed_at: string | null; stale: boolean }
+
+// Pillar names sometimes come back as markdown ("**", "**Tips**") — keep the words, drop the marks
+export function cleanPillar(s: unknown): string {
+  return typeof s === 'string' ? s.replace(/[*_#`~>]+/g, '').replace(/\s+/g, ' ').trim() : ''
+}
+export const isRealText = (s: string): boolean => /[\p{L}\p{N}]/u.test(s)
+
+// "Pillar: Tips" · "Topic: Who Emrise is for: …" · "Topic: your choice" — never empty or a markdown placeholder
+export function topicLabel(t: GoalTopic | undefined): string {
+  const pillar = cleanPillar(t?.pillar)
+  if (isRealText(pillar)) return `Pillar: ${pillar}`
+  const text = cleanPillar(t?.text)
+  return isRealText(text) ? `Topic: ${text}` : 'Topic: your choice'
+}
+
+// A task's description for display. Older posting tasks were saved with "Content pillar: **." when
+// the app had no real pillars — shown as "Topic: your choice." instead.
+export function taskDetail(t: Pick<GoalTask, 'detail'>): string {
+  const d = stripSourceIds(t.detail ?? '')
+  return d.replace(/^Content pillar:\s*([^.—\n]*?)\s*(?:—\s*idea:\s*"[^"]*")?\.\s*/, (m, p: string) => isRealText(cleanPillar(p)) ? m : 'Topic: your choice. ')
 }
 
 export type GoalTaskTag = 'inactive' | 'paid_community'
@@ -122,7 +152,7 @@ export const DURATIONS = [7, 14, 21, 30] as const
 
 export const FEASIBILITY_TEXT: Record<FeasibilityLabel, string> = {
   realistic: 'Realistic', ambitious: 'Ambitious', unlikely: 'Unlikely',
-  unknown: 'Unknown — check back after a few days of check-ins',
+  unknown: 'Not judged yet',
 }
 
 // ── Dates (YYYY-MM-DD strings, calendar arithmetic in UTC) ───────────────────
@@ -155,6 +185,7 @@ export interface FeasibilityInput {
   duration_days: number
   gained_last_7: number | null
   weekly_visitors: number | null
+  metric_label?: string
 }
 
 function labelFor(ratio: number | null, share: number | null): FeasibilityLabel {
@@ -168,7 +199,7 @@ function labelFor(ratio: number | null, share: number | null): FeasibilityLabel 
 
 // Core: required pace vs a known current pace (per day) and/or daily visitors
 function assess(o: {
-  remaining: number; days: number; start: number; current: number | null; dailyVisitors: number | null; measured: boolean
+  remaining: number; days: number; start: number; current: number | null; dailyVisitors: number | null; measured: boolean; metric?: string
 }): Feasibility {
   const required = o.days > 0 ? Math.max(0, o.remaining) / o.days : 0
   const current = o.current !== null && o.current > 0 ? o.current : null
@@ -198,13 +229,20 @@ function assess(o: {
     }
   }
 
+  if (label === 'unknown') {
+    const need = `Needs about ${fmtRate(required)} ${o.metric?.trim() || 'more'} a day.`
+    return { label, required_per_day: required, current_per_day: current, ratio, visitor_share: share, basis, suggested_target: null,
+      text: o.measured
+        ? `${need} Your check-ins don't show any gain yet, so Markr can't judge your pace.`
+        : `${need} Add how many you gained last week, or your weekly visitors, to see if that's realistic — otherwise Markr will judge it after ${MEASURED_AFTER} days of check-ins.` }
+  }
+
   const parts = [`Needs ~${fmtRate(required)}/day`]
   if (current !== null) {
     const pace = o.measured ? `you've averaged ~${fmtRate(current)}/day` : `you're at ~${fmtRate(current)}/day`
     parts.push(ratio! > 1 ? `${pace} (${ratio!.toFixed(1)}× faster)` : `${pace} (within your current pace)`)
   }
   if (share !== null) parts.push(`${fmtPct(share)} of your ~${fmtRate(o.dailyVisitors!)} daily visitors would need to convert`)
-  if (label === 'unknown') parts.push(FEASIBILITY_TEXT.unknown)
 
   return { label, required_per_day: required, current_per_day: current, ratio, visitor_share: share, basis, suggested_target: suggested, text: parts.join(' · ') }
 }
@@ -217,6 +255,7 @@ export function feasibility(i: FeasibilityInput): Feasibility {
     current: i.gained_last_7 !== null && i.gained_last_7 > 0 ? i.gained_last_7 / 7 : null,
     dailyVisitors: i.weekly_visitors !== null && i.weekly_visitors > 0 ? i.weekly_visitors / 7 : null,
     measured: false,
+    metric: i.metric_label,
   })
 }
 
@@ -251,6 +290,7 @@ export function measuredFeasibility(plan: GoalPlan): (Feasibility & { changed: b
     current: (last.value - g.start_value) / elapsed,
     dailyVisitors: g.weekly_visitors !== null && g.weekly_visitors > 0 ? g.weekly_visitors / 7 : null,
     measured: true,
+    metric: g.metric_label,
   })
   return { ...f, changed: f.label !== plan.feasibility.label }
 }
@@ -343,6 +383,12 @@ export function chartSeries(plan: GoalPlan): Array<{ day: number; date: string; 
   return out
 }
 
+// "Your landing page audit (5 Dec) found: “…”" — plus the re-run note when it predates the plan
+export function findingLine(f: GoalFinding): string {
+  const when = f.analyzed_at ? ` (${f.analyzed_at.slice(0, 10)})` : ''
+  return `${f.source}${when} found: “${f.text}”${f.stale ? ' — re-run your landing page audit first: this finding is from before your plan started.' : ''}`
+}
+
 // ── Daily email section ──────────────────────────────────────────────────────
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 const TYPE_EMOJI: Record<GoalTaskType, string> = { fix: '🔧', post: '📣', outreach: '✉️', content: '✍️', measure: '📊' }
@@ -358,7 +404,8 @@ export function goalEmailSection(plan: GoalPlan | null | undefined, today: strin
       <div style="padding:10px 0;border-bottom:1px solid rgba(255,255,255,.06);">
         <div style="font-size:14px;color:#f0f0f5;font-weight:600;">${TYPE_EMOJI[t.type] ?? '•'} ${esc(stripSourceIds(t.title))} <span style="font-size:11px;color:rgba(255,255,255,.4);font-weight:400;">· ~${Math.round(t.minutes)} min</span></div>
         ${(t.tags ?? []).length ? `<div style="font-size:11px;color:#f5a623;margin-top:3px;">${(t.tags ?? []).map(g => esc(TASK_TAG_TEXT[g] ?? '')).join(' · ')}</div>` : ''}
-        ${t.detail ? `<div style="font-size:13px;color:rgba(255,255,255,.7);line-height:1.6;margin-top:4px;">${esc(stripSourceIds(t.detail))}</div>` : ''}
+        ${t.detail ? `<div style="font-size:13px;color:rgba(255,255,255,.7);line-height:1.6;margin-top:4px;">${esc(taskDetail(t))}</div>` : ''}
+        ${t.finding ? `<div style="font-size:12px;color:rgba(255,255,255,.6);line-height:1.5;margin-top:4px;border-left:2px solid rgba(165,153,255,.5);padding-left:8px;">${esc(findingLine(t.finding))}</div>` : ''}
         <div style="font-size:11px;color:rgba(165,153,255,.8);margin-top:4px;">From: ${esc(t.source.label)}</div>
       </div>`).join('')
   return `

@@ -8,9 +8,9 @@
 // is a paid tactic at ₹0, or states a figure (a fact or claim) that isn't in the sources.
 
 import type { AppData, ViewType } from '../types'
-import type { GoalPlan, GoalPlanColumn, GoalSetup, GoalTask, GoalTaskType, GoalTaskStatus, GoalTaskTag, GoalWeek, GoalDay, GoalPostingFit, MissingInput } from '../../api/_lib/goalCore.ts'
+import type { GoalPlan, GoalPlanColumn, GoalSetup, GoalTask, GoalTaskType, GoalTaskStatus, GoalTaskTag, GoalWeek, GoalDay, GoalPostingFit, GoalTopic, GoalFinding, MissingInput } from '../../api/_lib/goalCore.ts'
 import {
-  stripSourceIds, feasibility, measuredFeasibility, weekBounds, weekCount, addDays, endDateFor, planStatus, latestValue, FEASIBILITY_TEXT,
+  stripSourceIds, cleanPillar, isRealText, feasibility, measuredFeasibility, weekBounds, weekCount, addDays, endDateFor, planStatus, latestValue, FEASIBILITY_TEXT,
 } from '../../api/_lib/goalCore.ts'
 import { readFirst100, placeTypeLabel, type First100Place } from './first100.ts'
 import { sourcedCompetitorFacts } from './competitors.ts'
@@ -44,10 +44,41 @@ export interface GoalSource {
   view: ViewType      // where the item lives in Markr
   place?: number      // place:n / draft:n → n (same community)
   tags?: GoalTaskTag[]
+  finding?: GoalFinding   // bottleneck / fix:n — the saved analysis's own words, attached to fix tasks
 }
 
 // Sourced rules / member info that say joining costs money or is limited to paying members
 const PAID_COMMUNITY = /\b(?:paid\s+(?:community|membership|members?|group|subscription|access|tier|plan)|members?[- ]only|membership\s+(?:fee|is\s+paid|required|costs?)|subscription\s+required|premium\s+(?:members?|membership|community|tier|access)|requires?\s+(?:a\s+)?(?:paid|premium)\b)/i
+
+// The landing-page items fix tasks may come from, each with its finding quoted from the CURRENT saved analysis
+const dateOnly = (iso: string | null | undefined) => (typeof iso === 'string' && /^\d{4}-\d{2}-\d{2}/.test(iso) ? iso.slice(0, 10) : null)
+export function landingFindings(app: Pick<AppData, 'url_analysis' | 'ai_recommendations' | 'ai_recommendations_at'>, planStart?: string): Array<Omit<GoalSource, 'finding'> & { finding: GoalFinding }> {
+  const ua = app.url_analysis
+  const out: Array<Omit<GoalSource, 'finding'> & { finding: GoalFinding }> = []
+  const stale = (at: string | null) => !!planStart && !!at && at < planStart
+  const bn = realBottleneck(ua)
+  if (bn && isRealText(bn.issue ?? '')) {
+    const at = dateOnly(ua?.analyzed_at)
+    out.push({ id: 'bottleneck', label: `Landing page bottleneck: ${bn.label}`, name: `your ${bn.label} bottleneck`, view: 'overview',
+      text: `#1 landing-page bottleneck: ${bn.label}${bn.score !== null ? ` (${bn.score}/10)` : ''}. The audit's finding, verbatim: "${clip(bn.issue, 240)}"`,
+      finding: { text: clip(bn.issue, 240), source: `Your landing page audit (${bn.label})`, analyzed_at: at, stale: stale(at) } })
+  }
+  const recAt = dateOnly(app.ai_recommendations_at) ?? dateOnly(ua?.analyzed_at)
+  ;(app.ai_recommendations?.priority_fixes ?? []).slice(0, 5).forEach((f, i) => {
+    if (!f?.fix) return
+    out.push({ id: `fix:${i + 1}`, label: `Landing page fix: ${clip(f.fix, 60)}`, name: 'the landing page fix', view: 'overview',
+      text: `Recommended fix, verbatim: "${clip(f.fix, 120)}" — how: "${clip(f.how, 220)}"`,
+      finding: { text: clip(f.fix, 160), source: 'Your landing page recommendations', analyzed_at: recAt, stale: stale(recAt) } })
+  })
+  return out
+}
+
+// A fix task's finding: saved on the task, or (older plans) looked up in the current saved analysis
+export function findingForTask(t: Pick<GoalTask, 'source' | 'finding'>, app: Pick<AppData, 'url_analysis' | 'ai_recommendations' | 'ai_recommendations_at'>, planStart: string): GoalFinding | null {
+  if (t.finding) return t.finding
+  if (t.source.id !== 'bottleneck' && !/^fix:\d+$/.test(t.source.id)) return null
+  return landingFindings(app, planStart).find(f => f.id === t.source.id)?.finding ?? null
+}
 
 export function placeTags(p: Pick<First100Place, 'possibly_inactive' | 'rules' | 'members'>): GoalTaskTag[] {
   const tags: GoalTaskTag[] = []
@@ -79,7 +110,8 @@ export function confirmedPlaces(app: AppData): First100Place[] {
 }
 
 // `excluded`: confirmed places left out because they're paid / members-only and the budget is ₹0
-export function buildGoalSources(app: AppData, budget: number, postOn: ChannelId[] = []): { sources: GoalSource[]; missing: MissingInput[]; places: First100Place[]; excluded: string[] } {
+// planStart: the plan's start date — a landing-page analysis from before it is flagged stale ("re-run your audit first")
+export function buildGoalSources(app: AppData, budget: number, postOn: ChannelId[] = [], planStart?: string): { sources: GoalSource[]; missing: MissingInput[]; places: First100Place[]; excluded: string[] } {
   const sources: GoalSource[] = []
   const missing: MissingInput[] = []
   const excluded: string[] = []
@@ -87,13 +119,10 @@ export function buildGoalSources(app: AppData, budget: number, postOn: ChannelId
   // Landing page: real bottleneck (only a dimension below 7) + AI priority fixes
   const ua = app.url_analysis
   if (!ua) missing.push('landing')
-  const bn = realBottleneck(ua)
-  if (bn) sources.push({ id: 'bottleneck', label: `Landing page bottleneck: ${bn.label}`, name: `your ${bn.label} bottleneck`, view: 'overview',
-    text: `#1 landing-page bottleneck: ${bn.label}${bn.score !== null ? ` (${bn.score}/10)` : ''} — ${clip(bn.issue, 200)}` })
-  ;(app.ai_recommendations?.priority_fixes ?? []).slice(0, 5).forEach((f, i) => {
-    if (!f?.fix) return
-    sources.push({ id: `fix:${i + 1}`, label: `Landing page fix: ${clip(f.fix, 60)}`, name: 'the landing page fix', view: 'overview', text: `${clip(f.fix, 120)} — how: ${clip(f.how, 220)}` })
-  })
+  for (const f of landingFindings(app, planStart)) {
+    const stale = f.finding.stale ? ` [AUDIT FROM ${f.finding.analyzed_at?.slice(0, 10)}, BEFORE THIS PLAN STARTED — the page may have changed]` : ''
+    sources.push({ ...f, text: `${f.text}${stale}` })
+  }
 
   // Founder brief (intent, not evidence)
   const b = app.founder_brief
@@ -190,14 +219,39 @@ export function defaultGoalChannels(app: Pick<AppData, 'gtm_analysis' | 'post_hi
 }
 
 // Content pillars (and their saved post ideas) from Markr's data: Content Studio's pillar suggestions, else the app's pillars
-export interface ContentTopic { pillar: string; ideas: string[] }
-export function contentTopics(app: Pick<AppData, 'pillar_suggestions' | 'pillars'>): ContentTopic[] {
-  const ps = app.pillar_suggestions
-  if (ps && typeof ps === 'object' && !Array.isArray(ps)) {
-    const t = Object.entries(ps).filter(([k]) => k.trim()).map(([k, v]) => ({ pillar: k.trim(), ideas: (Array.isArray(v) ? v : []).filter(x => typeof x === 'string' && x.trim()) }))
-    if (t.length) return t
+// Pillar names are cleaned of markdown ("**Tips**" → "Tips"); a name with no words ("**") is skipped.
+export interface ContentTopic extends GoalTopic { ideas: string[] }
+type TopicApp = Pick<AppData, 'pillar_suggestions' | 'pillars'> & Partial<Pick<AppData, 'name' | 'desc' | 'founder_brief'>>
+
+export function contentPillars(app: Pick<AppData, 'pillar_suggestions' | 'pillars'>): ContentTopic[] {
+  const out: ContentTopic[] = []
+  const add = (name: unknown, ideas: unknown) => {
+    const pillar = cleanPillar(name)
+    if (!isRealText(pillar) || out.some(t => t.pillar!.toLowerCase() === pillar.toLowerCase())) return
+    out.push({ pillar, ideas: (Array.isArray(ideas) ? ideas : []).map(cleanPillar).filter(isRealText) })
   }
-  return (app.pillars ?? []).filter(p => typeof p === 'string' && p.trim()).map(p => ({ pillar: p.trim(), ideas: [] }))
+  const ps: any = app.pillar_suggestions
+  if (Array.isArray(ps)) ps.forEach(x => add(x?.name, x?.ideas))
+  else if (ps && typeof ps === 'object') Object.entries(ps).forEach(([k, v]) => add(k, v))
+  if (!out.length) (app.pillars ?? []).forEach(p => add(p, []))
+  return out
+}
+
+// What posting tasks write about: the content pillars; with none, topics quoted from the founder
+// brief or the app's description; with neither, [] ("Topic: your choice").
+export function contentTopics(app: TopicApp): ContentTopic[] {
+  const pillars = contentPillars(app)
+  if (pillars.length) return pillars
+  const name = app.name || 'your app'
+  const b = app.founder_brief
+  const out: ContentTopic[] = []
+  const quote = (s: unknown) => { const t = cleanPillar(s); return isRealText(t) ? `"${clip(t, 110)}"` : null }
+  const aud = quote(b?.intended_audience), mission = quote(b?.mission), vision = quote(b?.vision), desc = quote(app.desc)
+  if (aud) out.push({ text: `who ${name} is for — ${aud}`, from: 'brief', ideas: [] })
+  if (mission) out.push({ text: `why you built ${name} — ${mission}`, from: 'brief', ideas: [] })
+  if (vision && !mission) out.push({ text: `where ${name} is going — ${vision}`, from: 'brief', ideas: [] })
+  if (desc) out.push({ text: `what ${name} does — ${desc}`, from: 'description', ideas: [] })
+  return out
 }
 
 export interface DayLoad { minutes: number; tasks: number }
@@ -278,18 +332,17 @@ export function postingTasks(c: {
       const t = c.topics.length ? c.topics[k % c.topics.length] : null
       const idea = t?.ideas.length ? t.ideas[Math.floor(k / c.topics.length) % t.ideas.length] : undefined
       k++
+      const how = `Generate it here (or in Content Studio), edit it into your own words, post it yourself, then mark it as posted.`
+      const what = t?.pillar ? `Content pillar: ${t.pillar}${idea ? ` — idea: "${clip(idea, 120)}"` : ''}.`
+        : t?.text ? `Topic: ${t.text}.` : 'Topic: your choice.'
+      const detail = `${what} ${how}` + (c.budget <= 0 ? ' Organic only — no ads or boosting.' : '')
       const label = CHANNEL_LABEL[ch]
-      const how = `Open Content Studio (${label} is preselected), generate it, edit it into your own words, then post it yourself.`
-      const detail = (t
-        ? `Content pillar: ${t.pillar}${idea ? ` — idea: "${clip(idea, 120)}"` : ''}. ${how}`
-        : `Markr has no content pillars for this app yet — pick today's angle in Content Studio. ${how}`)
-        + (c.budget <= 0 ? ' Organic only — no ads or boosting.' : '')
       return {
         id: `w${c.weekIndex + 1}-${date}-p-${ch}`, type: 'post' as const, title: POST_TITLE[ch], detail,
         minutes: Math.min(POSTING[ch].minutes, c.minutesPerDay),
         source: { id: `channel:${ch}`, label: `Content Studio: ${label}`, view: 'studio' },
         status: 'todo' as const, channel: ch,
-        ...(t ? { topic: { pillar: t.pillar, ...(idea ? { idea: clip(idea, 200) } : {}) } } : {}),
+        ...(t?.pillar ? { topic: { pillar: t.pillar, ...(idea ? { idea: clip(idea, 200) } : {}) } } : t?.text ? { topic: { text: t.text, ...(t.from ? { from: t.from } : {}) } } : {}),
       }
     }))
   }
@@ -404,6 +457,7 @@ RULES:
 - Never invent statistics, percentages, prices, member or follower counts, testimonials, quotes or results, and never predict outcomes. Action quantities are fine ("message 5 founders", "reply to 3 posts").
 - ${budgetRule(g.budget) || `Budget: ${budgetLabel(g.budget)}.`}
 - Fix the landing-page bottleneck early in the plan before driving traffic, when a fix source exists.
+- A "fix" task from bottleneck or fix: must act on that source's own finding — name the exact problem it states, in its words. No generic landing-page advice (e.g. "improve your headline", "add social proof") unless that is what the finding says. If the source is marked AUDIT … BEFORE THIS PLAN STARTED, make the task "Re-run your landing page audit first, then fix: …".
 ${history ? '- Lean toward the sources and task types that were done or got positive check-in notes last week; rework or drop what was skipped.\n' : ''}- End the week with one short "measure" task.
 
 Return JSON only, no markdown:
@@ -573,6 +627,7 @@ export function filterGroundedTasks(rawDays: Array<{ date?: unknown; tasks?: unk
         source: { id: src.id, label: src.label, view: src.view },
         status: 'todo',
         ...(src.tags?.length ? { tags: src.tags } : {}),
+        ...(src.finding && type === 'fix' ? { finding: src.finding } : {}),
       })
     }
   }
@@ -622,6 +677,34 @@ export function setTaskStatus(plan: GoalPlan, taskId: string, status: GoalTaskSt
     ...plan,
     weeks: plan.weeks.map(w => ({ ...w, days: w.days.map(d => ({ ...d, tasks: d.tasks.map(t => t.id === taskId ? { ...t, status, updated_at: now } : t) })) })),
   }
+}
+
+const updateTask = (plan: GoalPlan, taskId: string, fn: (t: GoalTask) => GoalTask): GoalPlan => ({
+  ...plan,
+  weeks: plan.weeks.map(w => ({ ...w, days: w.days.map(d => ({ ...d, tasks: d.tasks.map(t => t.id === taskId ? fn(t) : t) })) })),
+})
+
+// Posting task: a draft generated inline (or the founder's edit of it)
+export function setTaskDraft(plan: GoalPlan, taskId: string, text: string, edited: boolean, now = new Date().toISOString()): GoalPlan {
+  return updateTask(plan, taskId, t => ({
+    ...t,
+    draft: edited && t.draft ? { ...t.draft, text, edited_at: now } : { text, generated_at: now },
+  }))
+}
+
+// "Mark as posted" ticks the task done
+export function markPosted(plan: GoalPlan, taskId: string, now = new Date().toISOString()): GoalPlan {
+  return updateTask(plan, taskId, t => ({ ...t, status: 'done', updated_at: now, posted_at: now }))
+}
+
+// Edit the pace inputs from the plan page: feasibility is recomputed without restarting the plan
+export function setPaceInputs(plan: GoalPlan, gained_last_7: number | null, weekly_visitors: number | null): GoalPlan {
+  const goal = { ...plan.goal, gained_last_7, weekly_visitors }
+  const next: GoalPlan = { ...plan, goal, feasibility: feasibility(goal) }
+  const measured = measuredFeasibility(next)
+  if (measured) next.feasibility_measured = measured
+  else delete next.feasibility_measured
+  return next
 }
 
 export function applyCheckin(plan: GoalPlan, date: string, value: number | null, note: string | null, now = new Date().toISOString()): GoalPlan {
